@@ -268,7 +268,7 @@ func ignoreGone(err error) error {
 func (b *inotifyBackend) unwatch(root string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.removeTreeLocked(root)
+	b.releaseRootLocked(root)
 	delete(b.roots, root)
 }
 
@@ -282,7 +282,7 @@ func (b *inotifyBackend) syncRootLocked(root string, entry rootEntry, bt *batch)
 	}
 	if err != nil {
 		if _, existed := b.roots[root]; !existed {
-			b.removeTreeLocked(root)
+			b.releaseRootLocked(root)
 		}
 		return err
 	}
@@ -424,7 +424,15 @@ func (b *inotifyBackend) forgetLocked(path string, wd int32) {
 	}
 }
 
-func (b *inotifyBackend) removeTreeLocked(root string) {
+func (b *inotifyBackend) removeTreeLocked(dir string) {
+	for path, w := range b.pathToWd {
+		if isPathUnder(dir, path) {
+			b.rmWatchLocked(path, w.wd)
+		}
+	}
+}
+
+func (b *inotifyBackend) releaseRootLocked(root string) {
 	for path, w := range b.pathToWd {
 		if isPathUnder(root, path) && !b.roots.ownedElsewhere(path, root) {
 			b.rmWatchLocked(path, w.wd)

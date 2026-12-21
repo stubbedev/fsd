@@ -290,3 +290,29 @@ func TestRemovingAnAncestorPatternKeepsANestedOne(t *testing.T) {
 	}
 	assertNoWatcherEvents(t, w, testQuietTime)
 }
+
+func TestADirectoryMovedAwayStopsReporting(t *testing.T) {
+	root := t.TempDir()
+	elsewhere := t.TempDir()
+	moved := filepath.Join(root, "moved", "deep")
+	if err := os.MkdirAll(moved, testDirPerm); err != nil {
+		t.Fatal(err)
+	}
+	w, err := New(WithPaths(Literal(root)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	target := filepath.Join(elsewhere, "moved")
+	if err := os.Rename(filepath.Join(root, "moved"), target); err != nil {
+		t.Fatal(err)
+	}
+	waitForEvent(t, w, testEventTimeout, func(ev Event) bool {
+		return ev.Kind == Delete && samePath(ev.Path, filepath.Join(root, "moved"))
+	})
+	drainEvents(w, testSettleTime)
+	if err := os.WriteFile(filepath.Join(target, "deep", "x"), []byte("x"), testFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	assertNoWatcherEvents(t, w, testQuietTime)
+}
