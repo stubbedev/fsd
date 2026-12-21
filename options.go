@@ -14,7 +14,7 @@ type config struct {
 	paths    []string
 	include  []string
 	exclude  []string
-	kinds    map[EventKind]bool
+	kinds    kindSet
 	filter   func(Event) bool
 	debounce time.Duration
 	initial  bool
@@ -66,14 +66,11 @@ func WithKinds(kinds ...EventKind) Option {
 		if len(kinds) == 0 {
 			return errors.New(errNoKindsMsg)
 		}
-		if c.kinds == nil {
-			c.kinds = make(map[EventKind]bool, len(kinds))
-		}
 		for _, k := range kinds {
 			if k < Create || k > Delete {
 				return errors.New(errUnknownKindMsg)
 			}
-			c.kinds[k] = true
+			c.kinds |= 1 << k
 		}
 		return nil
 	}

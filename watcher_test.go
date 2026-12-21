@@ -53,11 +53,7 @@ func (f *fakeBackend) refresh(root string, prune pruneFunc) error {
 	if err := f.watchErrs[root]; err != nil {
 		return err
 	}
-	if _, ok := f.watched[root]; ok {
-		f.watched[root] = prune
-	} else {
-		f.watched[root] = prune
-	}
+	f.watched[root] = prune
 	f.refreshes[root]++
 	return nil
 }
@@ -99,34 +95,14 @@ func (f *fakeBackend) pushErr(t *testing.T, err error) {
 	f.errsCh <- err
 }
 
-func newFakeWatcher(t *testing.T, base string, fb *fakeBackend, opts ...Option) *Watcher {
-	t.Helper()
-	cfg := config{base: base, buffer: 64}
-	for _, opt := range opts {
-		if err := opt(&cfg); err != nil {
-			t.Fatalf("option: %v", err)
-		}
-	}
-	abs, err := filepath.Abs(cfg.base)
+func newFakeWatcher(tb testing.TB, base string, fb *fakeBackend, opts ...Option) *Watcher {
+	tb.Helper()
+	opts = append([]Option{WithBaseDir(base), WithBuffer(64)}, opts...)
+	w, err := newWatcher(func() (backend, error) { return fb, nil }, opts...)
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatalf("new watcher: %v", err)
 	}
-	baseSlash := filepath.ToSlash(abs)
-	include, err := compileFilterPatterns(cfg.include, baseSlash)
-	if err != nil {
-		t.Fatal(err)
-	}
-	exclude, err := compileFilterPatterns(cfg.exclude, baseSlash)
-	if err != nil {
-		t.Fatal(err)
-	}
-	w := newWithBackend(&cfg, fb, baseSlash, include, exclude)
-	t.Cleanup(func() { _ = w.Close() })
-	if len(cfg.paths) > 0 {
-		if err := w.Add(cfg.paths...); err != nil {
-			t.Fatalf("add initial paths: %v", err)
-		}
-	}
+	tb.Cleanup(func() { _ = w.Close() })
 	return w
 }
 
@@ -420,5 +396,70 @@ func TestOptionValidation(t *testing.T) {
 	}
 	if _, err := New(WithExclude("[bad")); err == nil {
 		t.Error("bad exclude should fail")
+	}
+}
+
+func TestWatcherUndrainedErrorsDoNotBlockEvents(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	fb := newFakeBackend()
+	w := newFakeWatcher(t, base, fb, WithPaths("**"))
+	backendErr := errors.New("backend failure")
+	extra := 3
+	for range defaultErrorBuffer + extra {
+		fb.pushErr(t, backendErr)
+	}
+	path := filepath.Join(base, "a.go")
+	fb.push(t, Create, path, false)
+	if ev := waitEvent(t, w, time.Second); ev.Path != path {
+		t.Fatalf("event = %+v", ev)
+	}
+	for range defaultErrorBuffer {
+		if err := <-w.Errors(); !errors.Is(err, backendErr) {
+			t.Fatalf("error = %v, want %v", err, backendErr)
+		}
+	}
+	var dropped uint64
+	for dropped < uint64(extra) {
+		fb.push(t, Create, path, false)
+		waitEvent(t, w, time.Second)
+		select {
+		case err := <-w.Errors():
+			var de *DroppedErrorsError
+			if !errors.As(err, &de) {
+				t.Fatalf("error = %v, want *DroppedErrorsError", err)
+			}
+			dropped += de.Count
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for dropped error report, have %d of %d", dropped, extra)
+		}
+	}
+	if dropped != uint64(extra) {
+		t.Fatalf("dropped = %d, want %d", dropped, extra)
+	}
+}
+
+func TestWatcherRollbackRestoresRetainedPrune(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	for _, name := range []string{"a", "b"} {
+		if err := os.Mkdir(filepath.Join(base, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fb := newFakeBackend()
+	w := newFakeWatcher(t, base, fb, WithPaths("a/x/**"))
+	rootA := filepath.Join(base, "a")
+	fb.mu.Lock()
+	fb.watchErrs[filepath.Join(base, "b")] = errors.New("boom")
+	fb.mu.Unlock()
+	if err := w.Add("a/y/**", "b/**"); err == nil {
+		t.Fatal("Add should fail")
+	}
+	fb.mu.Lock()
+	prune := fb.watched[rootA]
+	fb.mu.Unlock()
+	if !prune(filepath.Join(rootA, "y")) {
+		t.Fatal("retained root kept the prune of the failed Add")
 	}
 }

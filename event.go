@@ -2,6 +2,7 @@ package fsd
 
 import (
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -33,6 +34,12 @@ func (k EventKind) String() string {
 	}
 }
 
+type kindSet uint8
+
+const allKinds = kindSet(1<<Create | 1<<Modify | 1<<Delete)
+
+func (s kindSet) has(k EventKind) bool { return s&(1<<k) != 0 }
+
 type Event struct {
 	Kind  EventKind
 	Path  string
@@ -43,9 +50,16 @@ type Event struct {
 const (
 	errClosedMsg   = "fsd: watcher is closed"
 	errOverflowMsg = "fsd: kernel event queue overflowed"
+	errDroppedMsg  = "fsd: %d errors dropped because Errors() was not drained"
 )
 
 var (
 	ErrClosed   = errors.New(errClosedMsg)
 	ErrOverflow = errors.New(errOverflowMsg)
 )
+
+type DroppedErrorsError struct {
+	Count uint64
+}
+
+func (e *DroppedErrorsError) Error() string { return fmt.Sprintf(errDroppedMsg, e.Count) }

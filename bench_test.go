@@ -37,18 +37,12 @@ func BenchmarkWatchSpecMatch(b *testing.B) {
 func BenchmarkTranslate(b *testing.B) {
 	base := b.TempDir()
 	fb := newFakeBackend()
-	cfg := config{base: base, buffer: 64}
-	baseSlash := filepath.ToSlash(base)
-	w := newWithBackend(&cfg, fb, baseSlash, nil, nil)
-	if err := w.Add("**/*.go"); err != nil {
-		b.Fatal(err)
-	}
-	defer func() { _ = w.Close() }()
+	w := newFakeWatcher(b, base, fb, WithPaths("**/*.go"))
 	raw := rawEvent{path: filepath.Join(base, "src", "pkg", "file.go"), kind: Create}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		if _, ok := w.translateCore(raw); !ok {
+		if _, ok := w.translate(raw); !ok {
 			b.Fatal("event filtered")
 		}
 	}
@@ -57,13 +51,7 @@ func BenchmarkTranslate(b *testing.B) {
 func BenchmarkPumpEvent(b *testing.B) {
 	base := b.TempDir()
 	fb := newFakeBackend()
-	cfg := config{base: base, buffer: 64}
-	baseSlash := filepath.ToSlash(base)
-	w := newWithBackend(&cfg, fb, baseSlash, nil, nil)
-	if err := w.Add("**/*.go"); err != nil {
-		b.Fatal(err)
-	}
-	defer func() { _ = w.Close() }()
+	w := newFakeWatcher(b, base, fb, WithPaths("**/*.go"))
 	raw := rawEvent{path: filepath.Join(base, "src", "pkg", "file.go"), kind: Create}
 	b.ReportAllocs()
 	b.ResetTimer()

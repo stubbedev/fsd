@@ -74,6 +74,12 @@ _ = w.Remove("assets/**/*.{png,svg}")
 that is already watched is a no-op. Calling either after `Close` returns an
 error matching `fsd.ErrClosed`.
 
+### Errors
+
+Draining `Errors()` is optional. Errors never hold up event delivery: when the
+error channel is full, further errors are counted instead of queued, and once
+there is room again a `*fsd.DroppedErrorsError` reports how many were lost.
+
 ### Options
 
 | Option | Effect |
