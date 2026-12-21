@@ -216,6 +216,99 @@ func TestLinuxWatchNewSubfolders(t *testing.T) {
 	})
 }
 
+func TestLinuxPrunedDirectoryNotWatched(t *testing.T) {
+	dir := t.TempDir()
+	b, err := newBackend()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = b.close() }()
+	prune := func(path string) bool { return filepath.Base(path) == "vendor" }
+	if err := b.watch(dir, prune); err != nil {
+		t.Fatal(err)
+	}
+	vendor := filepath.Join(dir, "vendor")
+	if err := os.MkdirAll(filepath.Join(vendor, "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	for {
+		select {
+		case ev := <-b.events():
+			if ev.path == vendor {
+				b.(*inotifyBackend).mu.Lock()
+				_, watched := b.(*inotifyBackend).pathToWd[vendor]
+				_, nestedWatched := b.(*inotifyBackend).pathToWd[filepath.Join(vendor, "nested")]
+				b.(*inotifyBackend).mu.Unlock()
+				if watched || nestedWatched {
+					t.Fatal("pruned directory was watched")
+				}
+				return
+			}
+		case <-deadline.C:
+			t.Fatal("timed out waiting for vendor event")
+		}
+	}
+}
+
+func TestLinuxMovedInTree(t *testing.T) {
+	dir := t.TempDir()
+	outside := t.TempDir()
+	sub := filepath.Join(outside, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rootFile := filepath.Join(outside, "a.txt")
+	nestedFile := filepath.Join(sub, "b.txt")
+	for _, path := range []string{rootFile, nestedFile} {
+		if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w, err := New(WithBaseDir(dir), WithPaths(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+
+	moved := filepath.Join(dir, "moved")
+	if err := os.Rename(outside, moved); err != nil {
+		t.Fatal(err)
+	}
+	waitForEvent(t, w, 2*time.Second, func(ev Event) bool {
+		return ev.Kind == Create && ev.Path == moved && ev.IsDir
+	})
+	want := map[string]bool{
+		filepath.Join(moved, "a.txt"):        false,
+		filepath.Join(moved, "sub", "b.txt"): false,
+	}
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	for len(want) > 0 {
+		select {
+		case ev := <-w.Events():
+			if ev.Kind != Create {
+				continue
+			}
+			if isDir, ok := want[ev.Path]; ok && isDir == ev.IsDir {
+				delete(want, ev.Path)
+			}
+		case err := <-w.Errors():
+			t.Fatalf("watcher error: %v", err)
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for moved tree events, missing %v", want)
+		}
+	}
+	movedNested := filepath.Join(moved, "sub", "b.txt")
+	if err := os.WriteFile(movedNested, []byte("y"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitForEvent(t, w, 2*time.Second, func(ev Event) bool {
+		return ev.Kind == Modify && ev.Path == movedNested
+	})
+}
+
 func TestLinuxInitialAndDebounce(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "a.go"), []byte("x"), 0o644); err != nil {

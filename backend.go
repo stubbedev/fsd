@@ -28,6 +28,20 @@ type backend interface {
 	close() error
 }
 
+func joinPath(dir, name string) string {
+	if len(name) == 0 {
+		return dir
+	}
+	var sb strings.Builder
+	sb.Grow(len(dir) + len(name) + 1)
+	sb.WriteString(dir)
+	if len(dir) > 0 && dir[len(dir)-1] != pathSeparator[0] {
+		sb.WriteByte(pathSeparator[0])
+	}
+	sb.WriteString(name)
+	return sb.String()
+}
+
 func isPathUnder(root, path string) bool {
 	if path == root {
 		return true

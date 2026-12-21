@@ -7,9 +7,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io/fs"
-	"path/filepath"
-	"strings"
+	"io"
+	"os"
 	"sync"
 
 	"golang.org/x/sys/unix"
@@ -22,7 +21,9 @@ const (
 	inotifyEventHdrSize  = 16
 	inotifyUint32Size    = 4
 	inotifyReadBufSize   = 64 * 1024
+	inotifyPathBufSize   = 256
 	inotifyWakeByte      = byte(0)
+	inotifyReadChunk     = 256
 	errInotifyAddWatch   = "inotify add watch %q: %w"
 	errInotifyPoll       = "poll inotify fd: %w"
 	errInotifyRead       = "read inotify fd: %w"
@@ -45,6 +46,7 @@ type inotifyBackend struct {
 	pathToWd map[string]int32
 	roots    map[string]pruneFunc
 	closed   bool
+	pathBuf  []byte
 	evBuf    []rawEvent
 	errBuf   []error
 }
@@ -69,6 +71,7 @@ func newBackend() (backend, error) {
 		wdToPath: make(map[int32]string),
 		pathToWd: make(map[string]int32),
 		roots:    make(map[string]pruneFunc),
+		pathBuf:  make([]byte, 0, inotifyPathBufSize),
 	}
 	b.wg.Add(1)
 	go b.loop()
@@ -174,11 +177,11 @@ func (b *inotifyBackend) process(buf []byte) bool {
 			break
 		}
 		cp := bytes.IndexByte(buf[off:off+int(nameLen)], 0)
-		var name string
+		var name []byte
 		if cp >= 0 {
-			name = string(buf[off : off+cp])
+			name = buf[off : off+cp]
 		} else {
-			name = string(buf[off : off+int(nameLen)])
+			name = buf[off : off+int(nameLen)]
 		}
 		off += int(nameLen)
 		if mask&unix.IN_Q_OVERFLOW != 0 {
@@ -197,17 +200,10 @@ func (b *inotifyBackend) process(buf []byte) bool {
 		if !ok {
 			continue
 		}
-		target := dirPath
-		if name != "" {
-			if strings.HasSuffix(dirPath, pathSeparator) {
-				target = dirPath + name
-			} else {
-				target = dirPath + pathSeparator + name
-			}
-		}
 		isDir := mask&unix.IN_ISDIR != 0
 		switch {
 		case mask&(unix.IN_CREATE|unix.IN_MOVED_TO) != 0:
+			target := b.joinPathLocked(dirPath, name)
 			events = append(events, rawEvent{path: target, kind: Create, isDir: isDir})
 			if isDir {
 				prune := b.findPruneLocked(target)
@@ -216,12 +212,14 @@ func (b *inotifyBackend) process(buf []byte) bool {
 				}
 			}
 		case mask&(unix.IN_DELETE|unix.IN_MOVED_FROM) != 0:
+			target := b.joinPathLocked(dirPath, name)
 			events = append(events, rawEvent{path: target, kind: Delete, isDir: isDir})
 			if isDir {
 				b.removeTreeLocked(target)
 			}
 		case mask&unix.IN_MODIFY != 0:
 			if !isDir {
+				target := b.joinPathLocked(dirPath, name)
 				events = append(events, rawEvent{path: target, kind: Modify})
 			}
 		case mask&(unix.IN_DELETE_SELF|unix.IN_MOVE_SELF) != 0:
@@ -294,7 +292,7 @@ func (b *inotifyBackend) resyncLocked(events *[]rawEvent, errs *[]error) {
 	}
 	for _, root := range roots {
 		prune := b.roots[root]
-		if err := b.addTreeLocked(root, prune, false, events, errs); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := b.addTreeLocked(root, prune, false, events, errs); err != nil && !errors.Is(err, os.ErrNotExist) {
 			*errs = append(*errs, err)
 		}
 	}
@@ -314,65 +312,94 @@ func (b *inotifyBackend) findPruneLocked(target string) pruneFunc {
 	return bestPrune
 }
 
+func (b *inotifyBackend) joinPathLocked(dir string, name []byte) string {
+	if len(name) == 0 {
+		return dir
+	}
+	b.pathBuf = append(b.pathBuf[:0], dir...)
+	if dir[len(dir)-1] != pathSeparator[0] {
+		b.pathBuf = append(b.pathBuf, pathSeparator[0])
+	}
+	b.pathBuf = append(b.pathBuf, name...)
+	return string(b.pathBuf)
+}
+
 func (b *inotifyBackend) addTreeLocked(root string, prune pruneFunc, emit bool, events *[]rawEvent, errs *[]error) error {
-	emitEvent := func(ev rawEvent) {
-		if events != nil {
-			*events = append(*events, ev)
-		}
-	}
-	report := func(err error) {
-		if errs != nil {
-			*errs = append(*errs, err)
-		}
-	}
-	return filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			if path == root {
-				return walkErr
-			}
-			report(fmt.Errorf("walk %q: %w", path, walkErr))
-			if d != nil && d.IsDir() {
-				return filepath.SkipDir
-			}
+	var walk func(dir string, isRoot bool) error
+	walk = func(dir string, isRoot bool) error {
+		if prune != nil && prune(dir) {
 			return nil
 		}
-		if !d.IsDir() {
-			if emit && path != root {
-				emitEvent(rawEvent{path: path, kind: Create})
-			}
-			return nil
-		}
-		if prune != nil && prune(path) {
-			return filepath.SkipDir
-		}
-		if _, exists := b.pathToWd[path]; !exists {
-			wd, err := unix.InotifyAddWatch(b.fd, path, inotifyWatchMask)
+		if _, exists := b.pathToWd[dir]; !exists {
+			wd, err := unix.InotifyAddWatch(b.fd, dir, inotifyWatchMask)
 			if err != nil {
 				switch {
 				case errors.Is(err, unix.ENOENT):
-					if path == root {
+					if isRoot {
 						return err
 					}
 					return nil
 				case errors.Is(err, unix.EACCES), errors.Is(err, unix.EPERM):
-					report(fmt.Errorf(errInotifyAddWatch, path, err))
-					if path == root {
+					if errs != nil {
+						*errs = append(*errs, fmt.Errorf(errInotifyAddWatch, dir, err))
+					}
+					if isRoot {
 						return err
 					}
-					return filepath.SkipDir
+					return nil
 				default:
-					return fmt.Errorf(errInotifyAddWatch, path, err)
+					return fmt.Errorf(errInotifyAddWatch, dir, err)
 				}
-			} else {
-				b.wdToPath[int32(wd)] = path //nolint:gosec // inotify watch descriptors fit in int32
-				b.pathToWd[path] = int32(wd) //nolint:gosec // inotify watch descriptors fit in int32
+			}
+			b.wdToPath[int32(wd)] = dir //nolint:gosec // inotify watch descriptors fit in int32
+			b.pathToWd[dir] = int32(wd) //nolint:gosec // inotify watch descriptors fit in int32
+		}
+		if emit && !isRoot && events != nil {
+			*events = append(*events, rawEvent{path: dir, kind: Create, isDir: true})
+		}
+		f, err := os.Open(dir) //nolint:gosec // dir comes from a watch root or its directory entries
+		if err != nil {
+			if isRoot {
+				return err
+			}
+			if errs != nil {
+				*errs = append(*errs, fmt.Errorf("walk %q: %w", dir, err))
+			}
+			return nil
+		}
+		defer f.Close()
+		for {
+			entries, readErr := f.ReadDir(inotifyReadChunk)
+			for _, entry := range entries {
+				child := joinPath(dir, entry.Name())
+				if entry.IsDir() {
+					if err := walk(child, false); err != nil {
+						if errs != nil {
+							*errs = append(*errs, err)
+						}
+					}
+					continue
+				}
+				if emit && events != nil {
+					*events = append(*events, rawEvent{path: child, kind: Create})
+				}
+			}
+			if readErr == io.EOF {
+				break
+			}
+			if readErr != nil {
+				if isRoot {
+					return fmt.Errorf("walk %q: %w", dir, readErr)
+				}
+				if errs != nil {
+					*errs = append(*errs, fmt.Errorf("walk %q: %w", dir, readErr))
+				}
+				break
 			}
 		}
-		if emit && path != root {
-			emitEvent(rawEvent{path: path, kind: Create, isDir: true})
-		}
 		return nil
-	})
+	}
+	return walk(root, true)
 }
 
 func (b *inotifyBackend) removeTreeLocked(root string) {
