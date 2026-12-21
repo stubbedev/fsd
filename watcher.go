@@ -61,7 +61,7 @@ func New(opts ...Option) (*Watcher, error) {
 	return newWatcher(newBackend, opts...)
 }
 
-func newWatcher(openBackend func() (backend, error), opts ...Option) (*Watcher, error) {
+func newWatcher(openBackend func(kernelHints) (backend, error), opts ...Option) (*Watcher, error) {
 	cwd, err := os.Getwd()
 	if err != nil {
 		return nil, fmt.Errorf(errGetwdMsg, err)
@@ -91,10 +91,6 @@ func newWatcher(openBackend func() (backend, error), opts ...Option) (*Watcher, 
 	if err != nil {
 		return nil, err
 	}
-	be, err := openBackend()
-	if err != nil {
-		return nil, err
-	}
 	kinds := cfg.kinds
 	if kinds == 0 {
 		kinds = allKinds
@@ -108,7 +104,6 @@ func newWatcher(openBackend func() (backend, error), opts ...Option) (*Watcher, 
 		debounce:   cfg.debounce,
 		initial:    cfg.initial,
 		limit:      cfg.buffer,
-		be:         be,
 		out:        make(chan Event, min(cfg.buffer, eventChanSize)),
 		errs:       make(chan error, defaultErrorBuffer),
 		inject:     make(chan rawEvent, eventChanSize),
@@ -118,6 +113,9 @@ func newWatcher(openBackend func() (backend, error), opts ...Option) (*Watcher, 
 		plan:       newRootPlan(nestRoots),
 	}
 	w.pruneFn = w.prune
+	if w.be, err = openBackend(w); err != nil {
+		return nil, err
+	}
 	w.wg.Go(w.pump)
 	if err := w.Add(cfg.paths...); err != nil {
 		_ = w.Close()
@@ -262,6 +260,22 @@ func (w *Watcher) prune(dir string) bool {
 	}
 	return !w.index.needsDir(dirSlash)
 }
+
+func (w *Watcher) modifiesChildren(dir string) bool {
+	return w.kinds.has(Modify) && w.index.modifiesChildren(filepath.ToSlash(dir))
+}
+
+func (w *Watcher) eachLiteralFile(dir string, fn func(name string)) {
+	if w.kinds.has(Modify) {
+		w.index.eachLiteralFile(filepath.ToSlash(dir), fn)
+	}
+}
+
+func (w *Watcher) watchesFile(path string) bool {
+	return w.kinds.has(Modify) && w.index.literalFileAt(filepath.ToSlash(path))
+}
+
+func (w *Watcher) reportsModify() bool { return w.kinds.has(Modify) }
 
 func sortedKeys[V any](m map[string]V) []string {
 	keys := make([]string, 0, len(m))

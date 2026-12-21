@@ -316,3 +316,50 @@ func TestADirectoryMovedAwayStopsReporting(t *testing.T) {
 	}
 	assertNoWatcherEvents(t, w, testQuietTime)
 }
+
+func TestALiteralFileReportsEditsReplacementAndRecreation(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(file, []byte("1"), testFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	w, err := New(WithPaths(Literal(file)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	is := func(kind EventKind) func(Event) bool {
+		return func(ev Event) bool { return ev.Kind == kind && samePath(ev.Path, file) }
+	}
+	write := func(text string) {
+		t.Helper()
+		if err := os.WriteFile(file, []byte(text), testFilePerm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("22")
+	waitForEvent(t, w, testEventTimeout, is(Modify))
+	replacement := filepath.Join(dir, "config.yaml.tmp")
+	if err := os.WriteFile(replacement, []byte("333"), testFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, file); err != nil {
+		t.Fatal(err)
+	}
+	waitForEvent(t, w, testEventTimeout, func(ev Event) bool {
+		return ev.Kind != Delete && samePath(ev.Path, file)
+	})
+	drainEvents(w, testSettleTime)
+	write("4444")
+	waitForEvent(t, w, testEventTimeout, is(Modify))
+	drainEvents(w, testSettleTime)
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	waitForEvent(t, w, testEventTimeout, is(Delete))
+	write("5")
+	waitForEvent(t, w, testEventTimeout, is(Create))
+	drainEvents(w, testSettleTime)
+	write("66")
+	waitForEvent(t, w, testEventTimeout, is(Modify))
+}

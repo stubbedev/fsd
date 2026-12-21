@@ -17,6 +17,13 @@ const (
 	testFilePerm     = 0o644
 )
 
+type everyChange struct{}
+
+func (everyChange) modifiesChildren(string) bool         { return true }
+func (everyChange) eachLiteralFile(string, func(string)) {}
+func (everyChange) watchesFile(string) bool              { return false }
+func (everyChange) reportsModify() bool                  { return true }
+
 func waitForEvent(t *testing.T, w *Watcher, timeout time.Duration, want func(Event) bool) Event {
 	t.Helper()
 	deadline := time.NewTimer(timeout)

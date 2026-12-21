@@ -7,11 +7,13 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestLinuxPrunedDirectoryNotWatched(t *testing.T) {
 	dir := t.TempDir()
-	b, err := newBackend()
+	b, err := newBackend(everyChange{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +54,7 @@ func TestLinuxNarrowedPruneDropsWatches(t *testing.T) {
 	if err := os.MkdirAll(nested, testDirPerm); err != nil {
 		t.Fatal(err)
 	}
-	be, err := newBackend()
+	be, err := newBackend(everyChange{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,5 +85,62 @@ func TestLinuxNarrowedPruneDropsWatches(t *testing.T) {
 	defer b.mu.Unlock()
 	if len(b.pathToWd) != len(b.wdToPath) {
 		t.Fatalf("watch maps out of sync: %d paths, %d descriptors", len(b.pathToWd), len(b.wdToPath))
+	}
+}
+
+func inotifyOf(t *testing.T, w *Watcher) *inotifyBackend {
+	t.Helper()
+	b, ok := w.be.(*inotifyBackend)
+	if !ok {
+		t.Fatalf("backend is %T", w.be)
+	}
+	return b
+}
+
+func watchOf(b *inotifyBackend, path string) (inotifyWatch, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	w, ok := b.pathToWd[path]
+	return w, ok
+}
+
+func TestLinuxLiteralFilesAreWatchedByInode(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "a.nix")
+	if err := os.WriteFile(file, []byte("1"), testFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	w, err := New(WithPaths(Literal(file)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	b := inotifyOf(t, w)
+	if dw, _ := watchOf(b, dir); dw.mask&unix.IN_MODIFY != 0 {
+		t.Fatal("a directory holding only a literal file asks for every write in it")
+	}
+	if fw, ok := watchOf(b, file); !ok || !fw.file {
+		t.Fatal("the literal file has no watch of its own")
+	}
+	if err := w.Add(Literal(dir) + "/*"); err != nil {
+		t.Fatal(err)
+	}
+	if dw, _ := watchOf(b, dir); dw.mask&unix.IN_MODIFY == 0 {
+		t.Fatal("a glob over the directory does not see writes")
+	}
+	if _, ok := watchOf(b, file); ok {
+		t.Fatal("the file watch was kept next to a directory that reports writes")
+	}
+}
+
+func TestLinuxWithoutModifyNoDirectoryAsksForWrites(t *testing.T) {
+	dir := t.TempDir()
+	w, err := New(WithKinds(Create, Delete), WithPaths(Literal(dir)+"/*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	if dw, _ := watchOf(inotifyOf(t, w), dir); dw.mask&unix.IN_MODIFY != 0 {
+		t.Fatal("a watcher that drops modify events asks the kernel for them")
 	}
 }

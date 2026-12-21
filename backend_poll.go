@@ -52,7 +52,7 @@ type pollBackend struct {
 	loopBuf  batch
 }
 
-func newBackend() (backend, error) {
+func newBackend(kernelHints) (backend, error) {
 	b := &pollBackend{
 		sink:     newSink(),
 		roots:    make(rootSet),

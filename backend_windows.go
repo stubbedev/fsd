@@ -15,7 +15,8 @@ import (
 )
 
 const (
-	winWatchMask         = windows.FILE_NOTIFY_CHANGE_FILE_NAME | windows.FILE_NOTIFY_CHANGE_DIR_NAME | windows.FILE_NOTIFY_CHANGE_LAST_WRITE | windows.FILE_NOTIFY_CHANGE_SIZE
+	winNameMask          = windows.FILE_NOTIFY_CHANGE_FILE_NAME | windows.FILE_NOTIFY_CHANGE_DIR_NAME
+	winModifyMask        = windows.FILE_NOTIFY_CHANGE_LAST_WRITE | windows.FILE_NOTIFY_CHANGE_SIZE
 	winShareAll          = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
 	winOpenFlags         = windows.FILE_FLAG_BACKUP_SEMANTICS | windows.FILE_FLAG_OVERLAPPED
 	winReadBufSize       = 64 * 1024
@@ -43,7 +44,7 @@ const (
 	errWinWait           = "wait for directory changes: %w"
 )
 
-const nestRoots = true
+const nestRoots = false
 
 var procReadDirectoryChangesExW = windows.NewLazySystemDLL(winKernel32).NewProc(winReadChangesExName)
 
@@ -53,6 +54,7 @@ type winRoot struct {
 	handle    windows.Handle
 	prune     pruneFunc
 	subtree   bool
+	mask      uint32
 	ov        windows.Overlapped
 	bufs      [winBufCount][]byte
 	active    int
@@ -61,6 +63,7 @@ type winRoot struct {
 
 type windowsBackend struct {
 	sink
+	mask      uint32
 	port      windows.Handle
 	closeOnce sync.Once
 	wg        sync.WaitGroup
@@ -76,7 +79,7 @@ type windowsBackend struct {
 	loopBatch batch
 }
 
-func newBackend() (backend, error) {
+func newBackend(hints kernelHints) (backend, error) {
 	if err := procReadDirectoryChangesExW.Find(); err != nil {
 		return nil, err
 	}
@@ -84,8 +87,13 @@ func newBackend() (backend, error) {
 	if err != nil {
 		return nil, fmt.Errorf(errWinCreatePort, err)
 	}
+	mask := uint32(winNameMask)
+	if hints.reportsModify() {
+		mask |= winModifyMask
+	}
 	b := &windowsBackend{
 		sink:    newSink(),
+		mask:    mask,
 		port:    port,
 		roots:   make(map[uintptr]*winRoot),
 		byPath:  make(map[string]*winRoot),
@@ -153,6 +161,7 @@ func (b *windowsBackend) openLocked(watched watchRoot, prune pruneFunc) error {
 		handle:  handle,
 		prune:   prune,
 		subtree: watched.subtree,
+		mask:    b.mask,
 		bufs:    [winBufCount][]byte{make([]byte, winReadBufSize), make([]byte, winReadBufSize)},
 	}
 	if err := r.read(); err != nil {
@@ -196,7 +205,7 @@ func (r *winRoot) read() error {
 		uintptr(unsafe.Pointer(&buf[0])), //nolint:gosec // the buffer stays referenced by r until its completion is dequeued
 		uintptr(len(buf)),
 		r.watchSubtree(),
-		winWatchMask,
+		uintptr(r.mask),
 		0,
 		uintptr(unsafe.Pointer(&r.ov)), //nolint:gosec // the overlapped struct lives in r until its completion is dequeued
 		0,

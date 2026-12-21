@@ -690,11 +690,12 @@ func normalizeAbsPattern(alt, baseSlash string) (root string, segs []string) {
 }
 
 type watchSpec struct {
-	rootSlash string
-	root      string
-	matcher   *pathMatcher
-	deep      bool
-	existing  string
+	rootSlash   string
+	root        string
+	matcher     *pathMatcher
+	deep        bool
+	literalFile string
+	existing    string
 }
 
 func (s *watchSpec) needsSubtree() bool {
@@ -746,6 +747,7 @@ func compileWatchPattern(raw, baseSlash string) ([]*watchSpec, error) {
 				if err != nil {
 					return nil, err
 				}
+				spec.literalFile = filepath.Base(fullSlash)
 				specs = append(specs, spec)
 			default:
 				if len(segs) == 0 {

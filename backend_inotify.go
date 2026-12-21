@@ -22,7 +22,8 @@ const nestRoots = false
 const (
 	inotifyInitFlags     = unix.IN_CLOEXEC | unix.IN_NONBLOCK
 	inotifyDirOpenFlags  = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC
-	inotifyWatchMask     = unix.IN_MODIFY | unix.IN_CREATE | unix.IN_DELETE | unix.IN_MOVED_FROM | unix.IN_MOVED_TO | unix.IN_DELETE_SELF | unix.IN_MOVE_SELF | unix.IN_ONLYDIR | unix.IN_EXCL_UNLINK
+	inotifyDirMask       = unix.IN_CREATE | unix.IN_DELETE | unix.IN_MOVED_FROM | unix.IN_MOVED_TO | unix.IN_DELETE_SELF | unix.IN_MOVE_SELF | unix.IN_ONLYDIR | unix.IN_EXCL_UNLINK
+	inotifyFileMask      = unix.IN_MODIFY
 	inotifyEventHdrSize  = 16
 	inotifyUint32Size    = 4
 	inotifyReadBufSize   = 64 * 1024
@@ -47,8 +48,9 @@ type inotifyBackend struct {
 	closeOnce sync.Once
 	wg        sync.WaitGroup
 
+	hints      kernelHints
 	mu         sync.Mutex
-	wdToPath   map[int32]string
+	wdToPath   map[int32]inotifyTarget
 	pathToWd   map[string]inotifyWatch
 	gen        uint64
 	roots      rootSet
@@ -64,8 +66,15 @@ type inotifyBackend struct {
 }
 
 type inotifyWatch struct {
-	wd  int32
-	gen uint64
+	wd   int32
+	gen  uint64
+	mask uint32
+	file bool
+}
+
+type inotifyTarget struct {
+	path string
+	file bool
 }
 
 type treeWalk struct {
@@ -75,16 +84,17 @@ type treeWalk struct {
 	onDir  func(path string)
 }
 
-func newBackend() (backend, error) {
+func newBackend(hints kernelHints) (backend, error) {
 	fd, err := unix.InotifyInit1(inotifyInitFlags)
 	if err != nil {
 		return nil, fmt.Errorf(errInotifyCreateBase, err)
 	}
 	b := &inotifyBackend{
 		sink:       newSink(),
+		hints:      hints,
 		fd:         fd,
 		file:       os.NewFile(uintptr(fd), inotifyFileName),
-		wdToPath:   make(map[int32]string),
+		wdToPath:   make(map[int32]inotifyTarget),
 		pathToWd:   make(map[string]inotifyWatch),
 		roots:      make(rootSet),
 		pathBuf:    make([]byte, 0, inotifyPathBufSize),
@@ -149,8 +159,18 @@ func (b *inotifyBackend) process(buf []byte) bool {
 			b.resyncLocked(bt)
 			continue
 		}
-		dirPath, ok := b.wdToPath[wd]
+		watched, ok := b.wdToPath[wd]
 		if !ok {
+			continue
+		}
+		dirPath := watched.path
+		if watched.file {
+			switch {
+			case mask&unix.IN_IGNORED != 0:
+				b.forgetLocked(dirPath, wd)
+			case mask&unix.IN_MODIFY != 0:
+				bt.add(dirPath, Modify, false)
+			}
 			continue
 		}
 		isDir := mask&unix.IN_ISDIR != 0
@@ -160,8 +180,16 @@ func (b *inotifyBackend) process(buf []byte) bool {
 		case mask&(unix.IN_CREATE|unix.IN_MOVED_TO) != 0:
 			target := b.joinPathLocked(dirPath, name)
 			bt.add(target, Create, isDir)
-			if isDir {
+			switch {
+			case isDir:
 				b.adoptTreeLocked(target)
+			case b.pathToWd[dirPath].mask&unix.IN_MODIFY == 0 && b.hints.watchesFile(target):
+				if w, stale := b.pathToWd[target]; stale && w.file {
+					b.rmWatchLocked(target, w.wd)
+				}
+				if err := b.addFileWatchLocked(target); err != nil {
+					bt.fail(err)
+				}
 			}
 		case mask&unix.IN_DELETE != 0:
 			target := b.joinPathLocked(dirPath, name)
@@ -313,17 +341,51 @@ func (b *inotifyBackend) joinViewLocked(dir string, name []byte) string {
 }
 
 func (b *inotifyBackend) addWatchLocked(dir string) error {
-	if w, exists := b.pathToWd[dir]; exists {
-		w.gen = b.gen
+	mask := uint32(inotifyDirMask)
+	if b.hints.modifiesChildren(dir) {
+		mask |= unix.IN_MODIFY
+	}
+	if w, exists := b.pathToWd[dir]; !exists || w.mask != mask {
+		wd, err := unix.InotifyAddWatch(b.fd, dir, mask)
+		if err != nil {
+			return fmt.Errorf(errInotifyAddWatch, dir, err)
+		}
+		b.wdToPath[int32(wd)] = inotifyTarget{path: dir} //nolint:gosec // inotify watch descriptors fit in int32
+		w.wd = int32(wd)                                 //nolint:gosec // inotify watch descriptors fit in int32
+		w.mask = mask
 		b.pathToWd[dir] = w
+	}
+	w := b.pathToWd[dir]
+	w.gen = b.gen
+	b.pathToWd[dir] = w
+	var err error
+	b.hints.eachLiteralFile(dir, func(name string) {
+		path := dir + string(pathSep) + name
+		if mask&unix.IN_MODIFY != 0 {
+			if fw, ok := b.pathToWd[path]; ok && fw.file {
+				b.rmWatchLocked(path, fw.wd)
+			}
+			return
+		}
+		if ferr := b.addFileWatchLocked(path); ferr != nil && err == nil {
+			err = ferr
+		}
+	})
+	return err
+}
+
+func (b *inotifyBackend) addFileWatchLocked(path string) error {
+	if w, exists := b.pathToWd[path]; exists && w.file {
+		w.gen = b.gen
+		b.pathToWd[path] = w
 		return nil
 	}
-	wd, err := unix.InotifyAddWatch(b.fd, dir, inotifyWatchMask)
+	wd, err := unix.InotifyAddWatch(b.fd, path, inotifyFileMask)
 	if err != nil {
-		return fmt.Errorf(errInotifyAddWatch, dir, err)
+		return ignoreGone(fmt.Errorf(errInotifyAddWatch, path, err))
 	}
-	b.wdToPath[int32(wd)] = dir                               //nolint:gosec // inotify watch descriptors fit in int32
-	b.pathToWd[dir] = inotifyWatch{wd: int32(wd), gen: b.gen} //nolint:gosec // inotify watch descriptors fit in int32
+	b.wdToPath[int32(wd)] = inotifyTarget{path: path, file: true}                                 //nolint:gosec // inotify watch descriptors fit in int32
+	b.pathToWd[path] = inotifyWatch{wd: int32(wd), gen: b.gen, mask: inotifyFileMask, file: true} //nolint:gosec // inotify watch descriptors fit in int32
 	return nil
 }
 
@@ -419,7 +481,7 @@ func (b *inotifyBackend) forgetLocked(path string, wd int32) {
 	if w, ok := b.pathToWd[path]; ok && w.wd == wd {
 		delete(b.pathToWd, path)
 	}
-	if b.wdToPath[wd] == path {
+	if b.wdToPath[wd].path == path {
 		delete(b.wdToPath, wd)
 	}
 }

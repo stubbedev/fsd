@@ -222,7 +222,7 @@ type fseventsBackend struct {
 	dirStack  []string
 }
 
-func newBackend() (backend, error) {
+func newBackend(kernelHints) (backend, error) {
 	lib, err := loadFSEvents()
 	if err != nil {
 		return nil, err

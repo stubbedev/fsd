@@ -108,7 +108,7 @@ func (f *fakeBackend) pushErr(t *testing.T, err error) {
 func newFakeWatcher(tb testing.TB, base string, fb *fakeBackend, opts ...Option) *Watcher {
 	tb.Helper()
 	opts = append([]Option{WithBaseDir(base), WithBuffer(fakeEventBuffer)}, opts...)
-	w, err := newWatcher(func() (backend, error) { return fb, nil }, opts...)
+	w, err := newWatcher(func(kernelHints) (backend, error) { return fb, nil }, opts...)
 	if err != nil {
 		tb.Fatalf("new watcher: %v", err)
 	}

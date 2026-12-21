@@ -89,7 +89,7 @@ type kqueueBackend struct {
 	ignorePath func(path string)
 }
 
-func newBackend() (backend, error) {
+func newBackend(kernelHints) (backend, error) {
 	kq, err := unix.Kqueue()
 	if err != nil {
 		return nil, fmt.Errorf(errKqueueCreate, err)

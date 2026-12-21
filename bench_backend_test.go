@@ -29,7 +29,7 @@ func BenchmarkBackendWatchTree(b *testing.B) {
 	noPrune := func(string) bool { return false }
 	b.ReportAllocs()
 	for b.Loop() {
-		be, err := newBackend()
+		be, err := newBackend(everyChange{})
 		if err != nil {
 			b.Fatal(err)
 		}

@@ -123,6 +123,50 @@ func (idx *specIndex) needsDir(dirSlash string) bool {
 	return false
 }
 
+func (idx *specIndex) modifiesChildren(dirSlash string) bool {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	for dir, ok := dirSlash, true; ok; dir, ok = parentSlash(dir) {
+		specs := idx.specsAt(dir)
+		if len(specs) == 0 {
+			continue
+		}
+		rel := relBelow(dir, dirSlash)
+		for _, spec := range specs {
+			if rel == "" && spec.literalFile == "" || rel != "" && spec.matcher.canMatchDescendant(rel) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (idx *specIndex) eachLiteralFile(dirSlash string, fn func(name string)) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	for _, spec := range idx.specsAt(dirSlash) {
+		if spec.literalFile != "" {
+			fn(spec.literalFile)
+		}
+	}
+}
+
+func (idx *specIndex) literalFileAt(pathSlash string) bool {
+	dir, ok := parentSlash(pathSlash)
+	if !ok {
+		return false
+	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	name := relBelow(dir, pathSlash)
+	for _, spec := range idx.specsAt(dir) {
+		if spec.literalFile != "" && spec.matcher.match(name) {
+			return true
+		}
+	}
+	return false
+}
+
 type rootPlan struct {
 	nest  bool
 	roots map[string]*watchRoot

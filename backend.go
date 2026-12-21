@@ -13,6 +13,13 @@ type rawEvent struct {
 
 type pruneFunc func(dir string) bool
 
+type kernelHints interface {
+	modifiesChildren(dir string) bool
+	eachLiteralFile(dir string, fn func(name string))
+	watchesFile(path string) bool
+	reportsModify() bool
+}
+
 type backend interface {
 	watch(root watchRoot, prune pruneFunc) error
 	extend(root watchRoot, prune pruneFunc, regions []string) error

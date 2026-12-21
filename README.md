@@ -13,7 +13,7 @@ and has no dependencies beyond `golang.org/x/sys`. It never needs cgo.
 | Linux | inotify, one non-recursive watch per directory |
 | macOS | FSEvents |
 | FreeBSD, OpenBSD, NetBSD, DragonFly BSD | kqueue `EVFILT_VNODE` watches |
-| Windows | `ReadDirectoryChangesW`, one handle per root, recursive only where a pattern needs it |
+| Windows | `ReadDirectoryChangesW` with one handle per root, recursive only where a pattern needs it |
 | Everything else | polling fallback |
 
 The kernel notification backends use no polling, no per-event goroutines and no
@@ -134,7 +134,9 @@ never watched. Excluded subtrees whose pattern covers all descendants, such as
 ## Platform notes
 
 - Linux: one inotify watch is kept per directory, read through the Go runtime
-  poller. New directories are watched as soon as they appear; directories
+  poller. A directory asks the kernel for writes only when a pattern can match
+  a file in it and `Modify` is wanted; a literal file path gets a watch on the
+  file itself, so writes to its neighbours never leave the kernel. New directories are watched as soon as they appear; directories
   moved in with existing contents produce create events for the contents.
   Queue overflow reports `fsd.ErrOverflow` and re-arms watches.
 - macOS: one FSEvents stream covers every watch root, with no per-file
@@ -149,7 +151,10 @@ never watched. Excluded subtrees whose pattern covers all descendants, such as
   Registrations are batched into one `kevent` call where the OS supports
   `EV_RECEIPT`.
 - Windows: one `ReadDirectoryChangesExW` handle per watch root, recursive only
-  when a pattern can match below the root's direct children, all
+  when a pattern can match below the root's direct children. Nested roots
+  share their topmost root's handle, because an open handle on a directory
+  stops its ancestors from being renamed. Write notifications are only
+  requested when `Modify` is wanted. Handles are all
   completed through a single I/O completion port. Each notification carries
   the file attributes, so `IsDir` needs no extra lookups. Requires Windows 10
   1709 or later.
