@@ -210,6 +210,10 @@ type stateSet [setWords]uint64
 
 func (s *stateSet) set(i int)     { s[i>>6] |= 1 << (uint(i) & 63) }
 func (s stateSet) has(i int) bool { return s[i>>6]&(1<<(uint(i)&63)) != 0 }
+func (s *stateSet) or(other stateSet) {
+	s[0] |= other[0]
+	s[1] |= other[1]
+}
 
 func (s stateSet) anyBelow(n int) bool {
 	if n <= 0 {
@@ -235,7 +239,11 @@ func (s stateSet) anyBelow(n int) bool {
 
 type globPattern struct {
 	segs          []patSeg
+	closed        []stateSet
 	universalFrom int
+	universal     bool
+	single        bool
+	words         int
 }
 
 type pathMatcher struct {
@@ -462,7 +470,15 @@ func compileMatcher(patterns []string) (*pathMatcher, error) {
 			}
 			universalFrom = i
 		}
-		m.alts = append(m.alts, globPattern{segs: segs, universalFrom: universalFrom})
+		universal := len(segs) > 0 && universalFrom == 0
+		m.alts = append(m.alts, globPattern{
+			segs:          segs,
+			closed:        buildClosed(segs),
+			universalFrom: universalFrom,
+			universal:     universal,
+			single:        len(segs) == 1 && !segs[0].doubleStar,
+			words:         (len(segs) + 1 + 63) / 64,
+		})
 	}
 	return m, nil
 }
@@ -500,24 +516,26 @@ func (s patSeg) match(name string) bool {
 	return s.sm.match(name)
 }
 
-func (p globPattern) initial() stateSet {
-	var cur stateSet
-	cur.set(0)
-	return p.closure(cur)
-}
-
-func (p globPattern) closure(cur stateSet) stateSet {
-	for i := range p.segs {
-		if cur.has(i) && p.segs[i].doubleStar {
-			cur.set(i + 1)
+func buildClosed(segs []patSeg) []stateSet {
+	closed := make([]stateSet, len(segs)+1)
+	last := len(segs)
+	closed[last].set(last)
+	for i := last - 1; i >= 0; i-- {
+		closed[i].set(i)
+		if segs[i].doubleStar {
+			closed[i].or(closed[i+1])
 		}
 	}
-	return cur
+	return closed
+}
+
+func (p globPattern) initial() stateSet {
+	return p.closed[0]
 }
 
 func (p globPattern) step(cur stateSet, name string) stateSet {
 	var next stateSet
-	for w := range setWords {
+	for w := 0; w < len(cur) && w < p.words; w++ {
 		word := cur[w]
 		for word != 0 {
 			tz := bits.TrailingZeros64(word)
@@ -527,13 +545,13 @@ func (p globPattern) step(cur stateSet, name string) stateSet {
 				continue
 			}
 			if p.segs[i].doubleStar {
-				next.set(i)
+				next.or(p.closed[i])
 			} else if p.segs[i].match(name) {
-				next.set(i + 1)
+				next.or(p.closed[i+1])
 			}
 		}
 	}
-	return p.closure(next)
+	return next
 }
 
 type slashSegments struct {
@@ -571,14 +589,29 @@ func (p globPattern) run(s string) stateSet {
 }
 
 func (p globPattern) match(s string) bool {
+	if p.universal {
+		return true
+	}
+	if p.single {
+		if s == "" || strings.IndexByte(s, slashSep[0]) >= 0 {
+			return false
+		}
+		return p.segs[0].match(s)
+	}
 	return p.run(s).has(len(p.segs))
 }
 
 func (p globPattern) canMatchDescendant(s string) bool {
+	if p.universal {
+		return true
+	}
 	return p.run(s).anyBelow(len(p.segs))
 }
 
 func (p globPattern) allDescendantsMatched(s string) bool {
+	if p.universal {
+		return true
+	}
 	cur := p.run(s)
 	for i := p.universalFrom; i < len(p.segs); i++ {
 		if cur.has(i) {

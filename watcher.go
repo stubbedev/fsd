@@ -347,14 +347,20 @@ func coveredByAny(root string, roots []string) bool {
 		if other == root {
 			continue
 		}
-		rel, err := filepath.Rel(other, root)
-		if err != nil {
+		if isWindows {
+			rel, err := filepath.Rel(other, root)
+			if err != nil {
+				continue
+			}
+			if rel == "." {
+				continue
+			}
+			if rel != ".." && !strings.HasPrefix(rel, ".."+pathSeparator) {
+				return true
+			}
 			continue
 		}
-		if rel == "." {
-			continue
-		}
-		if rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		if isPathUnder(other, root) {
 			return true
 		}
 	}
@@ -411,10 +417,10 @@ func (w *Watcher) matchSpecs(slashPath string) bool {
 }
 
 func (w *Watcher) translate(raw rawEvent) (Event, bool) {
-	ev, ok := w.translateCore(raw)
-	if !ok {
+	if !w.accept(raw) {
 		return Event{}, false
 	}
+	ev := newEvent(raw)
 	if w.filter != nil && !w.filter(ev) {
 		return Event{}, false
 	}
@@ -422,15 +428,28 @@ func (w *Watcher) translate(raw rawEvent) (Event, bool) {
 }
 
 func (w *Watcher) translateCore(raw rawEvent) (Event, bool) {
-	ev := Event{
+	if !w.accept(raw) {
+		return Event{}, false
+	}
+	return newEvent(raw), true
+}
+
+func newEvent(raw rawEvent) Event {
+	return Event{
 		Kind:  raw.kind,
 		Path:  raw.path,
 		IsDir: raw.isDir,
 		Time:  time.Now().UTC(),
 	}
-	slash := filepath.ToSlash(ev.Path)
+}
+
+func (w *Watcher) accept(raw rawEvent) bool {
+	if w.kinds != nil && !w.kinds[raw.kind] {
+		return false
+	}
+	slash := filepath.ToSlash(raw.path)
 	if !w.matchSpecs(slash) {
-		return Event{}, false
+		return false
 	}
 	if len(w.include) > 0 {
 		matched := false
@@ -441,18 +460,15 @@ func (w *Watcher) translateCore(raw rawEvent) (Event, bool) {
 			}
 		}
 		if !matched {
-			return Event{}, false
+			return false
 		}
 	}
 	for _, m := range w.exclude {
 		if m.match(slash) {
-			return Event{}, false
+			return false
 		}
 	}
-	if w.kinds != nil && !w.kinds[ev.Kind] {
-		return Event{}, false
-	}
-	return ev, true
+	return true
 }
 
 type pendingKey struct {

@@ -19,6 +19,8 @@ func TestMatcherSyntax(t *testing.T) {
 		{name: "double star zero", pattern: "**/*.go", path: "main.go", want: true},
 		{name: "double star nested", pattern: "**/*.go", path: "a/b/main.go", want: true},
 		{name: "double star wrong suffix", pattern: "**/*.go", path: "a/b/main.txt", want: false},
+		{name: "double star only", pattern: "**", path: "a/b/c", want: true},
+		{name: "double star only single", pattern: "**", path: "c", want: true},
 		{name: "prefixed double star", pattern: "src/**/*.go", path: "src/main.go", want: true},
 		{name: "prefixed double star deep", pattern: "src/**/*.go", path: "src/a/b/main.go", want: true},
 		{name: "prefixed double star other root", pattern: "src/**/*.go", path: "other/main.go", want: false},
