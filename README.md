@@ -1,0 +1,133 @@
+# fsd
+
+File system delta: a low overhead file watching library for Go.
+
+`fsd` turns native operating system change notifications into a filtered stream of
+create, modify and delete events. It is meant to be imported by other Go programs
+and has no dependencies beyond `golang.org/x/sys`.
+
+## Backends
+
+| OS | Mechanism |
+| --- | --- |
+| Linux | inotify, one non-recursive watch per directory |
+| macOS, FreeBSD, OpenBSD, NetBSD, DragonFly BSD | kqueue `EVFILT_VNODE` watches |
+| Windows | `ReadDirectoryChangesW` with one recursive handle per root |
+| Everything else | polling fallback |
+
+The kernel notification backends use no polling, no per-event goroutines and no
+shell processes. Buffers are reused between reads, event slices are reused
+between batches, and the hot path from kernel event to `Event` channel performs
+zero allocations.
+
+## Usage
+
+```go
+package main
+
+import (
+	"fmt"
+	"log"
+
+	"github.com/stubbedev/fsd"
+)
+
+func main() {
+	w, err := fsd.New(
+		fsd.WithBaseDir("/srv/app"),
+		fsd.WithPaths("src/**/*.{go,mod}", "config/**"),
+		fsd.WithExclude("**/node_modules/**", "**/vendor/**"),
+		fsd.WithKinds(fsd.Create, fsd.Modify, fsd.Delete),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer w.Close()
+
+	for {
+		select {
+		case ev := <-w.Events():
+			fmt.Printf("%s %s (dir=%v)\n", ev.Kind, ev.Path, ev.IsDir)
+		case err := <-w.Errors():
+			log.Printf("watch error: %v", err)
+		}
+	}
+}
+```
+
+`Event.Path` is an absolute path in native OS form. `Event.Time` is UTC. A
+rename is reported as a delete of the old path followed by a create of the new
+path. Directory events carry `IsDir = true`, so a new subfolder anywhere under a
+watched tree arrives as a `Create` event with `IsDir` set to true.
+
+### Dynamic watches
+
+```go
+w, _ := fsd.New(fsd.WithBaseDir(root), fsd.WithExclude("**/.git/**"))
+defer w.Close()
+
+_ = w.Add("assets/**/*.{png,svg}")
+_ = w.Remove("assets/**/*.{png,svg}")
+```
+
+`Add` and `Remove` accept the same patterns as `WithPaths`. Adding a pattern
+that is already watched is a no-op. Calling either after `Close` returns an
+error matching `fsd.ErrClosed`.
+
+### Options
+
+| Option | Effect |
+| --- | --- |
+| `WithBaseDir(dir)` | Directory relative patterns resolve against; defaults to the working directory at `New` |
+| `WithPaths(patterns...)` | Watch patterns or literal paths |
+| `WithInclude(patterns...)` | Keep only events matching at least one pattern |
+| `WithExclude(patterns...)` | Drop events matching any pattern |
+| `WithKinds(kinds...)` | Keep only the listed event kinds |
+| `WithFilter(fn)` | Custom predicate applied after pattern and kind filters |
+| `WithDebounce(d)` | Coalesce repeated events of the same kind and path within `d` |
+| `WithInitialEvents()` | Emit `Create` events for paths that already match when registered |
+| `WithBuffer(n)` | Capacity of the `Events` channel (default 1024) |
+
+## Patterns
+
+Patterns use `/` as the separator on every platform, resolve relative to the
+base directory unless absolute, and support:
+
+- `*` any run of characters within one path segment
+- `?` one character within a segment
+- `[abc]`, `[a-z]`, `[!a-z]` character classes
+- `**` zero or more path segments
+- `{a,b}` brace alternatives
+- `\` escapes a metacharacter
+
+A literal directory path is watched recursively. A literal file path is watched
+for changes, deletion and recreation. A literal path that does not exist yet is
+watched for creation and, once it becomes a directory, for changes beneath it.
+
+Patterns are compiled once. Matching uses a small NFA over path segments with
+no per-event allocations. When a pattern has a static prefix such as
+`src/**/*.go`, that prefix becomes the watch root, so unrelated directories are
+never watched. Excluded subtrees whose pattern covers all descendants, such as
+`**/node_modules/**`, are skipped during traversal on Linux and BSD/macOS.
+
+## Platform notes
+
+- Linux: one inotify watch is kept per directory. New directories are watched
+  as soon as they appear; directories moved in with existing contents produce
+  create events for the contents. Queue overflow reports `fsd.ErrOverflow` and
+  re-arms watches.
+- macOS and BSD: kqueue requires an open descriptor per watched directory and
+  regular file. Directory changes are detected by comparing directory listings.
+- Windows: one recursive `ReadDirectoryChangesW` handle is used per watch root.
+  The directory set is tracked for `IsDir` on removals and renames.
+- The polling fallback scans once per second.
+- Symbolic links to directories are not followed.
+
+## Development
+
+```sh
+just check
+```
+
+`just check` runs vet, golangci-lint, tests and a build check. The flake
+provides the pinned Go toolchain and tools: `nix develop`, or `direnv allow`.
