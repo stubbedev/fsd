@@ -20,6 +20,7 @@ const (
 	kqueueMaxPending   = 256
 	kqueueReadDirChunk = 256
 	kqueueWakeByte     = byte(0)
+	kqueueWakeBufSize  = 64
 	kqueueNodeMask     = unix.NOTE_WRITE | unix.NOTE_EXTEND | unix.NOTE_DELETE | unix.NOTE_RENAME | unix.NOTE_REVOKE
 	kqueueGoneMask     = unix.NOTE_DELETE | unix.NOTE_RENAME | unix.NOTE_REVOKE
 	kqueueWriteMask    = unix.NOTE_WRITE | unix.NOTE_EXTEND
@@ -43,6 +44,7 @@ type kqueueNode struct {
 	fd      int
 	path    string
 	gen     uint64
+	listed  bool
 	entries map[string]kqueueEntry
 }
 
@@ -68,6 +70,8 @@ type kqueueBackend struct {
 	gen        uint64
 	closed     bool
 	changes    []unix.Kevent_t
+	closing    []int
+	wakeBuf    []byte
 	receipts   []unix.Kevent_t
 	dirStack   []*kqueueNode
 	loopBatch  batch
@@ -86,8 +90,15 @@ func newBackend() (backend, error) {
 		_ = unix.Close(kq)
 		return nil, fmt.Errorf(errKqueuePipe, err)
 	}
-	unix.CloseOnExec(pipe[0])
-	unix.CloseOnExec(pipe[1])
+	for _, fd := range pipe {
+		unix.CloseOnExec(fd)
+		if err := unix.SetNonblock(fd, true); err != nil {
+			_ = unix.Close(pipe[0])
+			_ = unix.Close(pipe[1])
+			_ = unix.Close(kq)
+			return nil, fmt.Errorf(errKqueuePipe, err)
+		}
+	}
 	wake := []unix.Kevent_t{{Ident: uint64(pipe[0]), Filter: unix.EVFILT_READ, Flags: kqueueAddFlags}} //nolint:gosec // file descriptors are non-negative
 	if _, err := unix.Kevent(kq, wake, nil, nil); err != nil {
 		_ = unix.Close(pipe[0])
@@ -105,6 +116,7 @@ func newBackend() (backend, error) {
 		roots:      make(rootSet),
 		changes:    make([]unix.Kevent_t, 0, kqueueMaxPending),
 		receipts:   make([]unix.Kevent_t, kqueueMaxPending),
+		wakeBuf:    make([]byte, kqueueWakeBufSize),
 		ignorePath: func(string) {},
 	}
 	b.adoptFile = func(path string) { b.loopBatch.add(path, Create, false) }
@@ -123,6 +135,7 @@ func (b *kqueueBackend) close() error {
 		for fd := range b.nodes {
 			_ = unix.Close(fd)
 		}
+		b.closePendingLocked()
 		clear(b.nodes)
 		clear(b.byPath)
 		b.mu.Unlock()
@@ -152,8 +165,11 @@ func (b *kqueueBackend) loop() {
 			ev := &events[i]
 			fd := int(ev.Ident) //nolint:gosec // idents are file descriptors
 			if fd == b.wakeR {
-				b.mu.Unlock()
-				return
+				if b.drainWakeLocked() {
+					b.mu.Unlock()
+					return
+				}
+				continue
 			}
 			node := b.nodes[fd]
 			if node == nil {
@@ -166,10 +182,38 @@ func (b *kqueueBackend) loop() {
 			}
 		}
 		b.flushChangesLocked(bt)
+		b.closePendingLocked()
 		b.mu.Unlock()
 		if !b.deliver(bt) {
 			return
 		}
+	}
+}
+
+func (b *kqueueBackend) drainWakeLocked() bool {
+	for {
+		if n, err := unix.Read(b.wakeR, b.wakeBuf); n <= 0 || err != nil {
+			break
+		}
+	}
+	select {
+	case <-b.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (b *kqueueBackend) closePendingLocked() {
+	for _, fd := range b.closing {
+		_ = unix.Close(fd)
+	}
+	b.closing = b.closing[:0]
+}
+
+func (b *kqueueBackend) wakeLoopLocked() {
+	if len(b.closing) > 0 {
+		_, _ = unix.Write(b.wakeW, []byte{kqueueWakeByte})
 	}
 }
 
@@ -191,6 +235,7 @@ func (b *kqueueBackend) watch(root string, prune pruneFunc) error {
 		b.roots[root] = prune
 		b.sweepLocked(root)
 	}
+	b.wakeLoopLocked()
 	b.mu.Unlock()
 	b.deliver(&bt)
 	return err
@@ -201,6 +246,7 @@ func (b *kqueueBackend) unwatch(root string) {
 	defer b.mu.Unlock()
 	delete(b.roots, root)
 	b.removeTreeLocked(root)
+	b.wakeLoopLocked()
 }
 
 func (b *kqueueBackend) addNodeLocked(path string, isDir bool, bt *batch) (*kqueueNode, error) {
@@ -245,7 +291,7 @@ func (b *kqueueBackend) flushChangesLocked(bt *batch) {
 }
 
 func (b *kqueueBackend) removeNodeLocked(node *kqueueNode) {
-	_ = unix.Close(node.fd)
+	b.closing = append(b.closing, node.fd)
 	delete(b.nodes, node.fd)
 	delete(b.byPath, node.path)
 }
@@ -296,6 +342,10 @@ func (b *kqueueBackend) walkLocked(root string, kw kqueueWalk) error {
 }
 
 func (b *kqueueBackend) listDirLocked(dir *kqueueNode, kw kqueueWalk, stack []*kqueueNode) ([]*kqueueNode, error) {
+	if dir.listed {
+		return b.remarkDirLocked(dir, kw, stack), nil
+	}
+	dir.listed = true
 	err := b.readDirLocked(dir.path, func(name string, isDir, regular bool) {
 		path := joinPath(dir.path, name)
 		dir.entries[name] = kqueueEntry{isDir: isDir, seen: b.gen}
@@ -328,6 +378,33 @@ func (b *kqueueBackend) listDirLocked(dir *kqueueNode, kw kqueueWalk, stack []*k
 		}
 	}
 	return stack, nil
+}
+
+func (b *kqueueBackend) remarkDirLocked(dir *kqueueNode, kw kqueueWalk, stack []*kqueueNode) []*kqueueNode {
+	for name, entry := range dir.entries {
+		if entry.gone {
+			continue
+		}
+		path := joinPath(dir.path, name)
+		if !entry.isDir {
+			if node, ok := b.byPath[path]; ok {
+				node.gen = b.gen
+			}
+			continue
+		}
+		if kw.prune(path) {
+			continue
+		}
+		child, err := b.addNodeLocked(path, true, kw.bt)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				kw.bt.fail(err)
+			}
+			continue
+		}
+		stack = append(stack, child)
+	}
+	return stack
 }
 
 func (b *kqueueBackend) readDirLocked(dir string, visit func(name string, isDir, regular bool)) error {
