@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"golang.org/x/sys/unix"
@@ -248,8 +249,8 @@ func (b *inotifyBackend) addAddedLocked(root, target string, prune pruneFunc, bt
 				break
 			}
 		}
-		for i := len(chain) - 1; i >= 0; i-- {
-			if err := b.addWatchLocked(chain[i]); err != nil {
+		for _, dir := range slices.Backward(chain) {
+			if err := b.addWatchLocked(dir); err != nil {
 				if errors.Is(err, unix.ENOENT) {
 					return nil
 				}
