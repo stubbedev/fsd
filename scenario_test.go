@@ -96,9 +96,19 @@ func TestEventsResumeAfterAnOverflow(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
 	fb := newFakeBackend()
-	w := newFakeWatcher(t, base, fb, WithPaths("**"), WithBuffer(2))
-	for i := range 6 {
-		fb.push(t, Create, filepath.Join(base, strconv.Itoa(i)), false)
+	fb.eventsCh = make(chan rawEvent)
+	const buffer = 2
+	w := newFakeWatcher(t, base, fb, WithPaths("**"), WithBuffer(buffer))
+	send := func(path string) {
+		t.Helper()
+		select {
+		case fb.eventsCh <- rawEvent{path: path, kind: Create}:
+		case <-time.After(fakeEventTimeout):
+			t.Fatalf("the watcher stopped reading the backend at %s", path)
+		}
+	}
+	for i := range 3 * buffer {
+		send(filepath.Join(base, strconv.Itoa(i)))
 	}
 	select {
 	case err := <-w.Errors():
@@ -108,12 +118,19 @@ func TestEventsResumeAfterAnOverflow(t *testing.T) {
 	case <-time.After(fakeEventTimeout):
 		t.Fatal("overflow not reported")
 	}
-	for range 2 {
-		waitEvent(t, w, fakeEventTimeout)
+	for i := range buffer {
+		if ev, want := waitEvent(t, w, fakeEventTimeout), filepath.Join(base, strconv.Itoa(i)); ev.Path != want {
+			t.Fatalf("queued event = %+v, want %s", ev, want)
+		}
 	}
 	after := filepath.Join(base, "after")
-	fb.push(t, Create, after, false)
-	if ev := waitEvent(t, w, fakeEventTimeout); ev.Path != after {
+	send(after)
+	last := filepath.Join(base, strconv.Itoa(3*buffer-1))
+	ev := waitEvent(t, w, fakeEventTimeout)
+	if ev.Path == last {
+		ev = waitEvent(t, w, fakeEventTimeout)
+	}
+	if ev.Path != after {
 		t.Fatalf("event after overflow = %+v", ev)
 	}
 }

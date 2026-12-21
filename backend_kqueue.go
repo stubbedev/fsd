@@ -303,7 +303,7 @@ func (b *kqueueBackend) extendLocked(regions []watchRegion, kw kqueueWalk) error
 		if region.kind != regionTree {
 			continue
 		}
-		if _, ok := b.byPath[region.path]; !ok {
+		if node, ok := b.byPath[region.path]; !ok || node.entries == nil {
 			continue
 		}
 		if err := b.walkLocked(region.path, kw); err != nil {
