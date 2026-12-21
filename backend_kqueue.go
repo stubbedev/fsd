@@ -1,4 +1,4 @@
-//go:build !fsd_poll && (freebsd || openbsd || netbsd || dragonfly || (darwin && !cgo))
+//go:build !fsd_poll && (freebsd || openbsd || netbsd || dragonfly)
 
 package fsd
 
@@ -20,7 +20,6 @@ const (
 	kqueueMaxPending   = 256
 	kqueueReadDirChunk = 256
 	kqueueWakeByte     = byte(0)
-	pipeEnds           = 2
 	kqueueNodeMask     = unix.NOTE_WRITE | unix.NOTE_EXTEND | unix.NOTE_DELETE | unix.NOTE_RENAME | unix.NOTE_REVOKE
 	kqueueGoneMask     = unix.NOTE_DELETE | unix.NOTE_RENAME | unix.NOTE_REVOKE
 	kqueueWriteMask    = unix.NOTE_WRITE | unix.NOTE_EXTEND

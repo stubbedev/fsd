@@ -1,71 +1,20 @@
-//go:build darwin && cgo && !fsd_poll
+//go:build darwin && !fsd_poll
 
 package fsd
-
-/*
-#cgo LDFLAGS: -framework CoreServices
-#include <CoreServices/CoreServices.h>
-#include <dispatch/dispatch.h>
-#include <stdint.h>
-#include <stdlib.h>
-
-extern void fsdEventsCallback(uintptr_t handle, size_t n, char **paths, FSEventStreamEventFlags *flags, FSEventStreamEventId *ids);
-
-static void fsd_callback(ConstFSEventStreamRef stream, void *info, size_t n, void *paths, const FSEventStreamEventFlags flags[], const FSEventStreamEventId ids[]) {
-	fsdEventsCallback((uintptr_t)info, n, (char **)paths, (FSEventStreamEventFlags *)flags, (FSEventStreamEventId *)ids);
-}
-
-static FSEventStreamRef fsd_create(uintptr_t handle, char **paths, CFIndex n, FSEventStreamEventId since, FSEventStreamCreateFlags flags) {
-	CFStringRef strs[n];
-	for (CFIndex i = 0; i < n; i++) {
-		strs[i] = CFStringCreateWithCString(NULL, paths[i], kCFStringEncodingUTF8);
-	}
-	CFArrayRef arr = CFArrayCreate(NULL, (const void **)strs, n, &kCFTypeArrayCallBacks);
-	for (CFIndex i = 0; i < n; i++) {
-		CFRelease(strs[i]);
-	}
-	FSEventStreamContext ctx = {0, (void *)handle, NULL, NULL, NULL};
-	FSEventStreamRef stream = FSEventStreamCreate(NULL, fsd_callback, &ctx, arr, since, 0.0, flags);
-	CFRelease(arr);
-	return stream;
-}
-
-static Boolean fsd_start(FSEventStreamRef stream, dispatch_queue_t queue) {
-	FSEventStreamSetDispatchQueue(stream, queue);
-	return FSEventStreamStart(stream);
-}
-
-static void fsd_noop(void *ctx) {}
-
-static FSEventStreamEventId fsd_stop(FSEventStreamRef stream, dispatch_queue_t queue) {
-	FSEventStreamStop(stream);
-	FSEventStreamInvalidate(stream);
-	dispatch_sync_f(queue, NULL, fsd_noop);
-	FSEventStreamEventId last = FSEventStreamGetLatestEventId(stream);
-	FSEventStreamRelease(stream);
-	return last;
-}
-
-static dispatch_queue_t fsd_queue(void) {
-	return dispatch_queue_create("fsd", DISPATCH_QUEUE_SERIAL);
-}
-
-static void fsd_queue_release(dispatch_queue_t queue) {
-	dispatch_release(queue);
-}
-*/
-import "C"
 
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
-	"runtime/cgo"
 	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"unsafe"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -83,10 +32,144 @@ const (
 	fseventsItemIsDir      = 0x00020000
 	fseventsDroppedMask    = fseventsMustScanSubs | fseventsUserDropped | fseventsKernelDropped
 	fseventsItemMask       = fseventsItemCreated | fseventsItemRemoved | fseventsItemRenamed | fseventsItemModified
+	fseventsWakeBufSize    = 1
+	fseventsPipeName       = "fsevents"
+	cfStringEncodingUTF8   = 0x08000100
+	dispatchTimeForever    = ^uintptr(0)
+	rtldNow                = 0x2
+	cBooleanMask           = 0xff
+	rtldDefault            = ^uintptr(1)
+	nulTerminator          = "\x00"
+	libCoreServices        = "/System/Library/Frameworks/CoreServices.framework/CoreServices"
+	libCoreFoundation      = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+	fseventsQueueLabel     = "fsd" + nulTerminator
+	errFSEventsOpenLib     = "fsd: load %s"
+	errFSEventsSymbol      = "fsd: resolve %s"
 	errFSEventsResolve     = "resolve watch root %q: %w"
 	errFSEventsCreate      = "fsd: create FSEvents stream for %d roots"
 	errFSEventsStart       = "fsd: start FSEvents stream for %d roots"
+	errFSEventsPipe        = "create FSEvents wake pipe: %w"
+	errFSEventsPath        = "fsd: watch root %q is not valid UTF-8"
+	errFSEventsRead        = "read FSEvents wake pipe: %w"
 )
+
+//go:cgo_import_dynamic fsd_dlopen dlopen "/usr/lib/libSystem.B.dylib"
+//go:cgo_import_dynamic fsd_dlsym dlsym "/usr/lib/libSystem.B.dylib"
+
+//go:linkname libcCall syscall.syscall6
+func libcCall(fn, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2 uintptr, err syscall.Errno)
+
+var (
+	dlopenAddr           uintptr
+	dlsymAddr            uintptr
+	fseventsCallbackAddr uintptr
+	fseventsNoopAddr     uintptr
+	fseventsCreateAddr   uintptr
+)
+
+var fseventsStreamCreateFn uintptr //nolint:unused // read by fsd_create_trampoline
+
+type fseventsShared struct {
+	write uintptr
+	wait  uintptr
+	fd    uintptr
+	sem   uintptr
+	n     uintptr
+	paths unsafe.Pointer
+	flags unsafe.Pointer
+	wake  byte //nolint:unused // the byte fsd_callback writes to the pipe
+}
+
+type fseventsContext struct {
+	version         uintptr
+	info            *fseventsShared
+	retain          uintptr
+	release         uintptr
+	copyDescription uintptr
+}
+
+type fseventsLib struct {
+	cfStringCreate   uintptr
+	cfArrayCreate    uintptr
+	cfRelease        uintptr
+	streamSetQueue   uintptr
+	streamStart      uintptr
+	streamStop       uintptr
+	streamInvalidate uintptr
+	streamRelease    uintptr
+	streamLatestID   uintptr
+	queueCreate      uintptr
+	objectRelease    uintptr
+	syncF            uintptr
+	semCreate        uintptr
+	semSignal        uintptr
+	semWait          uintptr
+	write            uintptr
+}
+
+var loadFSEvents = sync.OnceValues(func() (*fseventsLib, error) {
+	coreServices, err := dlopen(libCoreServices)
+	if err != nil {
+		return nil, err
+	}
+	coreFoundation, err := dlopen(libCoreFoundation)
+	if err != nil {
+		return nil, err
+	}
+	var createFn uintptr
+	lib := &fseventsLib{}
+	for _, sym := range []struct {
+		handle uintptr
+		name   string
+		dst    *uintptr
+	}{
+		{coreFoundation, "CFStringCreateWithCString", &lib.cfStringCreate},
+		{coreFoundation, "CFArrayCreate", &lib.cfArrayCreate},
+		{coreFoundation, "CFRelease", &lib.cfRelease},
+		{coreServices, "FSEventStreamCreate", &createFn},
+		{coreServices, "FSEventStreamSetDispatchQueue", &lib.streamSetQueue},
+		{coreServices, "FSEventStreamStart", &lib.streamStart},
+		{coreServices, "FSEventStreamStop", &lib.streamStop},
+		{coreServices, "FSEventStreamInvalidate", &lib.streamInvalidate},
+		{coreServices, "FSEventStreamRelease", &lib.streamRelease},
+		{coreServices, "FSEventStreamGetLatestEventId", &lib.streamLatestID},
+		{rtldDefault, "dispatch_queue_create", &lib.queueCreate},
+		{rtldDefault, "dispatch_release", &lib.objectRelease},
+		{rtldDefault, "dispatch_sync_f", &lib.syncF},
+		{rtldDefault, "dispatch_semaphore_create", &lib.semCreate},
+		{rtldDefault, "dispatch_semaphore_signal", &lib.semSignal},
+		{rtldDefault, "dispatch_semaphore_wait", &lib.semWait},
+		{rtldDefault, "write", &lib.write},
+	} {
+		if *sym.dst, err = dlsym(sym.handle, sym.name); err != nil {
+			return nil, err
+		}
+	}
+	fseventsStreamCreateFn = createFn
+	return lib, nil
+})
+
+func cString(s string) []byte {
+	return append([]byte(s), 0)
+}
+
+func dlopen(path string) (uintptr, error) {
+	name := cString(path)
+	handle, _, _ := libcCall(dlopenAddr, uintptr(unsafe.Pointer(&name[0])), rtldNow, 0, 0, 0, 0)
+	if handle == 0 {
+		return 0, fmt.Errorf(errFSEventsOpenLib, path)
+	}
+	return handle, nil
+}
+
+func dlsym(handle uintptr, symbol string) (uintptr, error) {
+	name := cString(symbol)
+	addr, _, _ := libcCall(dlsymAddr, handle, uintptr(unsafe.Pointer(&name[0])), 0, 0, 0, 0)
+	if addr == 0 {
+		return 0, fmt.Errorf(errFSEventsSymbol, symbol)
+	}
+	return addr, nil
+}
 
 type fseventsRoot struct {
 	path     string
@@ -94,16 +177,26 @@ type fseventsRoot struct {
 	prune    pruneFunc
 }
 
+type fseventsStream struct {
+	ref     uintptr
+	array   uintptr
+	strings []uintptr
+}
+
 type fseventsBackend struct {
 	sink
-	handle    cgo.Handle
-	queue     C.dispatch_queue_t
+	lib       *fseventsLib
+	shared    *fseventsShared
+	ctx       *fseventsContext
+	queue     uintptr
+	wakeR     *os.File
+	wakeW     *os.File
 	closeOnce sync.Once
-
-	snapshot atomic.Pointer[[]fseventsRoot]
+	wg        sync.WaitGroup
+	snapshot  atomic.Pointer[[]fseventsRoot]
 
 	mu     sync.Mutex
-	stream C.FSEventStreamRef
+	stream fseventsStream
 	lastID uint64
 	closed bool
 
@@ -112,13 +205,36 @@ type fseventsBackend struct {
 }
 
 func newBackend() (backend, error) {
+	lib, err := loadFSEvents()
+	if err != nil {
+		return nil, err
+	}
+	var pipe [pipeEnds]int
+	if err := unix.Pipe(pipe[:]); err != nil {
+		return nil, fmt.Errorf(errFSEventsPipe, err)
+	}
+	unix.CloseOnExec(pipe[0])
+	unix.CloseOnExec(pipe[1])
+	if err := unix.SetNonblock(pipe[0], true); err != nil {
+		_ = unix.Close(pipe[0])
+		_ = unix.Close(pipe[1])
+		return nil, fmt.Errorf(errFSEventsPipe, err)
+	}
+	queue, _, _ := libcCall(lib.queueCreate, uintptr(unsafe.Pointer(unsafe.StringData(fseventsQueueLabel))), 0, 0, 0, 0, 0)
+	sem, _, _ := libcCall(lib.semCreate, 0, 0, 0, 0, 0, 0)
+	shared := &fseventsShared{write: lib.write, wait: lib.semWait, fd: uintptr(pipe[1]), sem: sem}
 	b := &fseventsBackend{
 		sink:   newSink(),
-		queue:  C.fsd_queue(),
+		lib:    lib,
+		shared: shared,
+		ctx:    &fseventsContext{info: shared},
+		queue:  queue,
+		wakeR:  os.NewFile(uintptr(pipe[0]), fseventsPipeName),
+		wakeW:  os.NewFile(uintptr(pipe[1]), fseventsPipeName),
 		lastID: fseventsSinceNow,
 	}
 	b.snapshot.Store(&[]fseventsRoot{})
-	b.handle = cgo.NewHandle(b)
+	b.wg.Go(b.loop)
 	return b, nil
 }
 
@@ -129,12 +245,29 @@ func (b *fseventsBackend) close() error {
 		b.closed = true
 		b.stopLocked()
 		b.mu.Unlock()
-		C.fsd_queue_release(b.queue)
-		b.handle.Delete()
-		close(b.out)
-		close(b.errs)
+		_ = b.wakeW.Close()
+		b.wg.Wait()
+		_ = b.wakeR.Close()
+		_, _, _ = libcCall(b.lib.objectRelease, b.shared.sem, 0, 0, 0, 0, 0)
+		_, _, _ = libcCall(b.lib.objectRelease, b.queue, 0, 0, 0, 0, 0)
 	})
 	return nil
+}
+
+func (b *fseventsBackend) loop() {
+	defer close(b.out)
+	defer close(b.errs)
+	var wake [fseventsWakeBufSize]byte
+	for {
+		if _, err := b.wakeR.Read(wake[:]); err != nil {
+			if !errors.Is(err, io.EOF) && !errors.Is(err, os.ErrClosed) {
+				b.reportError(fmt.Errorf(errFSEventsRead, err))
+			}
+			return
+		}
+		b.process()
+		_, _, _ = libcCall(b.lib.semSignal, b.shared.sem, 0, 0, 0, 0, 0)
+	}
 }
 
 func (b *fseventsBackend) watch(root string, prune pruneFunc) error {
@@ -175,11 +308,31 @@ func (b *fseventsBackend) unwatch(root string) {
 }
 
 func (b *fseventsBackend) stopLocked() {
-	if b.stream == nil {
+	s := b.stream
+	if s.ref == 0 {
 		return
 	}
-	b.lastID = uint64(C.fsd_stop(b.stream, b.queue))
-	b.stream = nil
+	lib := b.lib
+	_, _, _ = libcCall(lib.streamStop, s.ref, 0, 0, 0, 0, 0)
+	_, _, _ = libcCall(lib.streamInvalidate, s.ref, 0, 0, 0, 0, 0)
+	_, _, _ = libcCall(lib.syncF, b.queue, 0, fseventsNoopAddr, 0, 0, 0)
+	last, _, _ := libcCall(lib.streamLatestID, s.ref, 0, 0, 0, 0, 0)
+	b.lastID = uint64(last)
+	b.releaseStream(s)
+	b.stream = fseventsStream{}
+}
+
+func (b *fseventsBackend) releaseStream(s fseventsStream) {
+	lib := b.lib
+	if s.ref != 0 {
+		_, _, _ = libcCall(lib.streamRelease, s.ref, 0, 0, 0, 0, 0)
+	}
+	if s.array != 0 {
+		_, _, _ = libcCall(lib.cfRelease, s.array, 0, 0, 0, 0, 0)
+	}
+	for _, str := range s.strings {
+		_, _, _ = libcCall(lib.cfRelease, str, 0, 0, 0, 0, 0)
+	}
 }
 
 func (b *fseventsBackend) restartLocked(roots []fseventsRoot) error {
@@ -188,39 +341,41 @@ func (b *fseventsBackend) restartLocked(roots []fseventsRoot) error {
 	if len(roots) == 0 {
 		return nil
 	}
-	paths := make([]*C.char, 0, len(roots))
+	lib := b.lib
+	s := fseventsStream{strings: make([]uintptr, 0, len(roots))}
 	for _, r := range roots {
-		paths = append(paths, C.CString(r.resolved))
-	}
-	defer func() {
-		for _, p := range paths {
-			C.free(unsafe.Pointer(p))
+		name := cString(r.resolved)
+		str, _, _ := libcCall(lib.cfStringCreate, 0, uintptr(unsafe.Pointer(&name[0])), cfStringEncodingUTF8, 0, 0, 0)
+		if str == 0 {
+			b.releaseStream(s)
+			return fmt.Errorf(errFSEventsPath, r.resolved)
 		}
-	}()
-	stream := C.fsd_create(C.uintptr_t(b.handle), &paths[0], C.CFIndex(len(paths)), C.FSEventStreamEventId(b.lastID), fseventsCreateFlags)
-	if stream == nil {
-		return fmt.Errorf(errFSEventsCreate, len(paths))
+		s.strings = append(s.strings, str)
 	}
-	if C.fsd_start(stream, b.queue) == 0 {
-		C.FSEventStreamInvalidate(stream)
-		C.FSEventStreamRelease(stream)
-		return fmt.Errorf(errFSEventsStart, len(paths))
+	s.array, _, _ = libcCall(lib.cfArrayCreate, 0, uintptr(unsafe.Pointer(&s.strings[0])), uintptr(len(s.strings)), 0, 0, 0)
+	s.ref, _, _ = libcCall(fseventsCreateAddr, 0, fseventsCallbackAddr, uintptr(unsafe.Pointer(b.ctx)), s.array, uintptr(b.lastID), fseventsCreateFlags)
+	if s.ref == 0 {
+		b.releaseStream(s)
+		return fmt.Errorf(errFSEventsCreate, len(roots))
 	}
-	b.stream = stream
+	_, _, _ = libcCall(lib.streamSetQueue, s.ref, b.queue, 0, 0, 0, 0)
+	if ok, _, _ := libcCall(lib.streamStart, s.ref, 0, 0, 0, 0, 0); ok&cBooleanMask == 0 {
+		_, _, _ = libcCall(lib.streamInvalidate, s.ref, 0, 0, 0, 0, 0)
+		b.releaseStream(s)
+		return fmt.Errorf(errFSEventsStart, len(roots))
+	}
+	b.stream = s
 	return nil
 }
 
-//export fsdEventsCallback
-func fsdEventsCallback(handle C.uintptr_t, n C.size_t, paths **C.char, flags *C.FSEventStreamEventFlags, _ *C.FSEventStreamEventId) {
-	b := cgo.Handle(handle).Value().(*fseventsBackend) //nolint:errcheck,forcetypeassert // the handle always wraps the backend
-	b.process(unsafe.Slice(paths, n), unsafe.Slice(flags, n))
-}
-
-func (b *fseventsBackend) process(paths []*C.char, flags []C.FSEventStreamEventFlags) {
+func (b *fseventsBackend) process() {
 	bt := &b.loopBatch
 	roots := *b.snapshot.Load()
+	n := int(b.shared.n)
+	paths := unsafe.Slice((**byte)(b.shared.paths), n)
+	flags := unsafe.Slice((*uint32)(b.shared.flags), n)
 	for i, p := range paths {
-		f := uint32(flags[i])
+		f := flags[i]
 		if f&fseventsDroppedMask != 0 {
 			bt.fail(ErrOverflow)
 			continue
@@ -228,7 +383,7 @@ func (b *fseventsBackend) process(paths []*C.char, flags []C.FSEventStreamEventF
 		if f&fseventsItemMask == 0 {
 			continue
 		}
-		path, prune, ok := translate(roots, C.GoString(p))
+		path, prune, ok := translate(roots, unix.BytePtrToString(p))
 		if !ok {
 			continue
 		}

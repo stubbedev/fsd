@@ -4,15 +4,14 @@ File system delta: a low overhead file watching library for Go.
 
 `fsd` turns native operating system change notifications into a filtered stream of
 create, modify and delete events. It is meant to be imported by other Go programs
-and has no dependencies beyond `golang.org/x/sys`. On macOS with cgo it links
-the CoreServices framework.
+and has no dependencies beyond `golang.org/x/sys`. It never needs cgo.
 
 ## Backends
 
 | OS | Mechanism |
 | --- | --- |
 | Linux | inotify, one non-recursive watch per directory |
-| macOS | FSEvents (cgo), kqueue when built without cgo |
+| macOS | FSEvents |
 | FreeBSD, OpenBSD, NetBSD, DragonFly BSD | kqueue `EVFILT_VNODE` watches |
 | Windows | `ReadDirectoryChangesW` with one recursive handle per root |
 | Everything else | polling fallback |
@@ -124,14 +123,15 @@ never watched. Excluded subtrees whose pattern covers all descendants, such as
   poller. New directories are watched as soon as they appear; directories
   moved in with existing contents produce create events for the contents.
   Queue overflow reports `fsd.ErrOverflow` and re-arms watches.
-- macOS with cgo (the default for native builds): one FSEvents stream covers
-  every watch root, with no per-file descriptors. FSEvents can merge flags for
-  one path, so an ambiguous change is resolved with one `lstat`. Symlinked
-  roots such as `/var` are reported under the path that was watched.
-- BSD, and macOS built with `CGO_ENABLED=0`: kqueue requires an open
-  descriptor per watched directory and regular file. Directory changes are
-  detected by comparing directory listings. Registrations are batched into
-  one `kevent` call where the OS supports `EV_RECEIPT`.
+- macOS: one FSEvents stream covers every watch root, with no per-file
+  descriptors. CoreServices is loaded with `dlopen` when the first watcher is
+  created, without cgo. FSEvents can merge flags for one path, so an
+  ambiguous change is resolved with one `lstat`. Symlinked roots such as
+  `/var` are reported under the path that was watched.
+- BSD: kqueue requires an open descriptor per watched directory and regular
+  file. Directory changes are detected by comparing directory listings.
+  Registrations are batched into one `kevent` call where the OS supports
+  `EV_RECEIPT`.
 - Windows: one recursive `ReadDirectoryChangesExW` handle per watch root, all
   completed through a single I/O completion port. Each notification carries
   the file attributes, so `IsDir` needs no extra lookups. Requires Windows 10

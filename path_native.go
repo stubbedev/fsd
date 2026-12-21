@@ -1,4 +1,4 @@
-//go:build fsd_poll || !(windows || (darwin && cgo))
+//go:build fsd_poll || !(windows || darwin)
 
 package fsd
 

@@ -45,6 +45,10 @@ linters:
           - errcheck
           - gosec
           - unparam
+      - path: backend_fsevents\.go
+        linters:
+          - gosec
+        text: G103
 
 issues:
   max-issues-per-linter: 0
