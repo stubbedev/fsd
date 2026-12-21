@@ -48,6 +48,12 @@ type kqueueNode struct {
 	entries map[string]kqueueEntry
 }
 
+type kqueueCreated struct {
+	name    string
+	isDir   bool
+	regular bool
+}
+
 type kqueueWalk struct {
 	prune  pruneFunc
 	bt     *batch
@@ -74,6 +80,7 @@ type kqueueBackend struct {
 	wakeBuf    []byte
 	receipts   []unix.Kevent_t
 	dirStack   []*kqueueNode
+	created    []kqueueCreated
 	loopBatch  batch
 	adoptFile  func(path string)
 	adoptDir   func(path string)
@@ -304,6 +311,15 @@ func (b *kqueueBackend) removeTreeLocked(root string) {
 	}
 }
 
+func (b *kqueueBackend) deleteTreeLocked(path string, isDir bool, bt *batch) {
+	if node, ok := b.byPath[path]; ok && node.entries != nil {
+		for name, entry := range node.entries {
+			b.deleteTreeLocked(joinPath(path, name), entry.isDir, bt)
+		}
+	}
+	bt.add(path, Delete, isDir)
+}
+
 func (b *kqueueBackend) sweepLocked(root string) {
 	for path, node := range b.byPath {
 		if node.gen != b.gen && isPathUnder(root, path) {
@@ -439,11 +455,16 @@ func (b *kqueueBackend) dirEventLocked(node *kqueueNode, fflags uint32, bt *batc
 
 func (b *kqueueBackend) dirGoneLocked(node *kqueueNode, bt *batch) {
 	path := node.path
-	b.removeTreeLocked(path)
 	var st unix.Stat_t
 	if err := unix.Stat(path, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		if _, parentWatched := b.byPath[filepath.Dir(path)]; parentWatched {
+			return
+		}
+		b.deleteTreeLocked(path, true, bt)
+		b.removeTreeLocked(path)
 		return
 	}
+	b.removeTreeLocked(path)
 	prune, ok := b.roots.pruneFor(path)
 	if !ok {
 		return
@@ -462,37 +483,26 @@ func (b *kqueueBackend) rescanLocked(dir *kqueueNode, bt *batch) {
 		return
 	}
 	b.gen++
-	adopt := kqueueWalk{prune: prune, bt: bt, onFile: b.adoptFile, onDir: b.adoptDir}
+	created := b.created[:0]
 	err := b.readDirLocked(dir.path, func(name string, isDir, regular bool) {
 		old, existed := dir.entries[name]
+		dir.entries[name] = kqueueEntry{isDir: isDir, seen: b.gen}
 		if existed && old.isDir == isDir && !old.gone {
-			dir.entries[name] = kqueueEntry{isDir: isDir, seen: b.gen}
 			return
 		}
-		path := joinPath(dir.path, name)
 		if existed {
-			bt.add(path, Delete, old.isDir)
+			path := joinPath(dir.path, name)
+			b.deleteTreeLocked(path, old.isDir, bt)
 			b.removeTreeLocked(path)
 		}
-		dir.entries[name] = kqueueEntry{isDir: isDir, seen: b.gen}
-		bt.add(path, Create, isDir)
-		switch {
-		case isDir:
-			if err := b.walkLocked(path, adopt); err != nil && !errors.Is(err, os.ErrNotExist) {
-				bt.fail(err)
-			}
-		case regular:
-			if _, err := b.addNodeLocked(path, false, bt); err != nil {
-				bt.fail(err)
-			}
-		}
+		created = append(created, kqueueCreated{name: name, isDir: isDir, regular: regular})
 	})
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			b.removeTreeLocked(dir.path)
-			return
+		clear(created)
+		b.created = created[:0]
+		if !errors.Is(err, os.ErrNotExist) {
+			bt.fail(err)
 		}
-		bt.fail(err)
 		return
 	}
 	for name, entry := range dir.entries {
@@ -500,10 +510,27 @@ func (b *kqueueBackend) rescanLocked(dir *kqueueNode, bt *batch) {
 			continue
 		}
 		path := joinPath(dir.path, name)
-		bt.add(path, Delete, entry.isDir)
+		b.deleteTreeLocked(path, entry.isDir, bt)
 		b.removeTreeLocked(path)
 		delete(dir.entries, name)
 	}
+	adopt := kqueueWalk{prune: prune, bt: bt, onFile: b.adoptFile, onDir: b.adoptDir}
+	for _, c := range created {
+		path := joinPath(dir.path, c.name)
+		bt.add(path, Create, c.isDir)
+		switch {
+		case c.isDir:
+			if err := b.walkLocked(path, adopt); err != nil && !errors.Is(err, os.ErrNotExist) {
+				bt.fail(err)
+			}
+		case c.regular:
+			if _, err := b.addNodeLocked(path, false, bt); err != nil && !errors.Is(err, os.ErrNotExist) {
+				bt.fail(err)
+			}
+		}
+	}
+	clear(created)
+	b.created = created[:0]
 }
 
 func (b *kqueueBackend) fileEventLocked(node *kqueueNode, fflags uint32, bt *batch) {
