@@ -4,10 +4,7 @@ package fsd
 
 import (
 	"encoding/binary"
-	"errors"
 	"fmt"
-	"io"
-	"os"
 	"sync"
 	"syscall"
 	"unicode/utf16"
@@ -23,7 +20,6 @@ const (
 	winOpenFlags         = windows.FILE_FLAG_BACKUP_SEMANTICS | windows.FILE_FLAG_OVERLAPPED
 	winReadBufSize       = 64 * 1024
 	winPathScratchSize   = 512
-	winReadDirChunk      = 256
 	winQuitKey           = 0
 	winFirstRootKey      = 1
 	winWatchSubtree      = 1
@@ -42,7 +38,6 @@ const (
 	errWinAssociate      = "associate %q with completion port: %w"
 	errWinRead           = "read directory changes for %q: %w"
 	errWinWait           = "wait for directory changes: %w"
-	errWinWalk           = "scan %q: %w"
 )
 
 var procReadDirectoryChangesExW = windows.NewLazySystemDLL(winKernel32).NewProc(winReadChangesExName)
@@ -273,7 +268,7 @@ func (b *windowsBackend) parse(root string, prune pruneFunc, buf []byte, bt *bat
 		case windows.FILE_ACTION_ADDED, windows.FILE_ACTION_RENAMED_NEW_NAME:
 			bt.add(path, Create, isDir)
 			if isDir {
-				b.adoptTree(path, prune, bt)
+				b.dirStack = adoptTree(path, prune, bt, b.dirStack)
 			}
 		case windows.FILE_ACTION_REMOVED, windows.FILE_ACTION_RENAMED_OLD_NAME:
 			bt.add(path, Delete, isDir)
@@ -286,48 +281,6 @@ func (b *windowsBackend) parse(root string, prune pruneFunc, buf []byte, bt *bat
 			return
 		}
 		off += int(next)
-	}
-}
-
-func (b *windowsBackend) adoptTree(root string, prune pruneFunc, bt *batch) {
-	if prune(root) {
-		return
-	}
-	stack := append(b.dirStack[:0], root)
-	for len(stack) > 0 {
-		dir := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		var err error
-		stack, err = adoptDir(dir, prune, bt, stack)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			bt.fail(fmt.Errorf(errWinWalk, dir, err))
-		}
-	}
-	b.dirStack = stack[:0]
-}
-
-func adoptDir(dir string, prune pruneFunc, bt *batch, stack []string) ([]string, error) {
-	f, err := os.Open(dir) //nolint:gosec // dir lies under a watched root
-	if err != nil {
-		return stack, err
-	}
-	defer f.Close()
-	for {
-		entries, err := f.ReadDir(winReadDirChunk)
-		for _, entry := range entries {
-			path := dir + string(pathSep) + entry.Name()
-			isDir := entry.IsDir()
-			bt.add(path, Create, isDir)
-			if isDir && !prune(path) {
-				stack = append(stack, path)
-			}
-		}
-		if err == io.EOF {
-			return stack, nil
-		}
-		if err != nil {
-			return stack, err
-		}
 	}
 }
 

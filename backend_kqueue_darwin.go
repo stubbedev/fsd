@@ -1,4 +1,4 @@
-//go:build darwin && !fsd_poll
+//go:build darwin && !cgo && !fsd_poll
 
 package fsd
 

@@ -1,4 +1,4 @@
-//go:build !fsd_poll && (linux || darwin || freebsd || openbsd || netbsd || dragonfly)
+//go:build !fsd_poll && (linux || freebsd || openbsd || netbsd || dragonfly || (darwin && !cgo))
 
 package fsd
 
