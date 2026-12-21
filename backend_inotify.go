@@ -374,8 +374,12 @@ func (b *inotifyBackend) extendLocked(root string, region watchRegion, entry roo
 	return ignoreGone(b.walkLocked(region.path, treeWalk{prune: entry.prune, bt: bt, onFile: b.ignoreFile, onDir: b.ignoreDir}))
 }
 
+func gone(err error) bool {
+	return errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR)
+}
+
 func ignoreGone(err error) error {
-	if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) {
+	if gone(err) {
 		return nil
 	}
 	return err
@@ -447,6 +451,9 @@ func (b *inotifyBackend) addWatchLocked(dir string) error {
 	if w, exists := b.pathToWd[dir]; !exists || w.file || w.mask != mask {
 		w = inotifyWatch{}
 		wd, err := unix.InotifyAddWatch(b.fd, dir, mask)
+		if gone(err) {
+			return err
+		}
 		if err != nil {
 			return fmt.Errorf(errInotifyAddWatch, dir, err)
 		}
@@ -483,15 +490,20 @@ func (b *inotifyBackend) addFileWatchLocked(path string) error {
 		return nil
 	}
 	var st unix.Stat_t
-	if err := unix.Stat(path, &st); err != nil {
-		return ignoreGone(fmt.Errorf(errInotifyAddWatch, path, err))
+	if err := unix.Stat(path, &st); gone(err) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf(errStatEntry, path, err)
 	}
 	if st.Mode&unix.S_IFMT == unix.S_IFDIR {
 		return nil
 	}
 	wd, err := unix.InotifyAddWatch(b.fd, path, inotifyFileMask)
+	if gone(err) {
+		return nil
+	}
 	if err != nil {
-		return ignoreGone(fmt.Errorf(errInotifyAddWatch, path, err))
+		return fmt.Errorf(errInotifyAddWatch, path, err)
 	}
 	b.wdToPath[int32(wd)] = inotifyTarget{path: path, file: true}                                 //nolint:gosec // inotify watch descriptors fit in int32
 	b.pathToWd[path] = inotifyWatch{wd: int32(wd), gen: b.gen, mask: inotifyFileMask, file: true} //nolint:gosec // inotify watch descriptors fit in int32

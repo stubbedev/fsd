@@ -1,6 +1,7 @@
 package fsd
 
 import (
+	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
@@ -126,5 +127,37 @@ func BenchmarkLiteralPlainPath(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		_ = Literal("/home/user/project/src/main.go")
+	}
+}
+
+func BenchmarkAddLiteralFile(b *testing.B) {
+	dir := b.TempDir()
+	const files = 4096
+	for i := range files {
+		if err := os.WriteFile(filepath.Join(dir, strconv.Itoa(i)), nil, testFilePerm); err != nil {
+			b.Fatal(err)
+		}
+	}
+	w, err := New(WithFlushOnly())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	b.ReportAllocs()
+	i := 0
+	for b.Loop() {
+		if err := w.Add(Literal(filepath.Join(dir, strconv.Itoa(i%files)))); err != nil {
+			b.Fatal(err)
+		}
+		i++
+		if i%files == 0 {
+			b.StopTimer()
+			for j := range files {
+				if err := w.Remove(Literal(filepath.Join(dir, strconv.Itoa(j)))); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.StartTimer()
+		}
 	}
 }
