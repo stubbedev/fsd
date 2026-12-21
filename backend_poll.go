@@ -35,20 +35,23 @@ type pollBackend struct {
 	wg       sync.WaitGroup
 	wake     chan struct{}
 
-	mu     sync.Mutex
-	roots  map[string]pruneFunc
-	snap   map[string]pollEntry
-	closed bool
+	mu       sync.Mutex
+	roots    map[string]pruneFunc
+	snap     map[string]pollEntry
+	nextSnap map[string]pollEntry
+	rootBuf  []pollRootScan
+	closed   bool
 }
 
 func newBackend() (backend, error) {
 	b := &pollBackend{
-		out:   make(chan rawEvent, backendEventBuffer),
-		errs:  make(chan error, defaultErrorBuffer),
-		done:  make(chan struct{}),
-		wake:  make(chan struct{}, 1),
-		roots: make(map[string]pruneFunc),
-		snap:  make(map[string]pollEntry),
+		out:      make(chan rawEvent, backendEventBuffer),
+		errs:     make(chan error, defaultErrorBuffer),
+		done:     make(chan struct{}),
+		wake:     make(chan struct{}, 1),
+		roots:    make(map[string]pruneFunc),
+		snap:     make(map[string]pollEntry),
+		nextSnap: make(map[string]pollEntry),
 	}
 	b.wg.Add(1)
 	go b.loop()
@@ -136,6 +139,13 @@ func (b *pollBackend) unwatch(root string) error {
 
 func (b *pollBackend) scanRoot(root string, prune pruneFunc) (map[string]pollEntry, error) {
 	entries := make(map[string]pollEntry)
+	if err := b.scanRootInto(root, prune, entries); err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+func (b *pollBackend) scanRootInto(root string, prune pruneFunc, entries map[string]pollEntry) error {
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if path == root {
@@ -160,9 +170,9 @@ func (b *pollBackend) scanRoot(root string, prune pruneFunc) (map[string]pollEnt
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf(pollWalkErrMSG, root, err)
+		return fmt.Errorf(pollWalkErrMSG, root, err)
 	}
-	return entries, nil
+	return nil
 }
 
 func (b *pollBackend) loop() {
@@ -182,21 +192,17 @@ func (b *pollBackend) loop() {
 
 func (b *pollBackend) pollOnce() {
 	b.mu.Lock()
-	next := make(map[string]pollEntry)
-	roots := make([]pollRootScan, 0, len(b.roots))
+	next := b.nextSnap
+	clear(next)
+	roots := b.rootBuf[:0]
 	for root, prune := range b.roots {
 		roots = append(roots, pollRootScan{root: root, prune: prune})
 	}
 	sort.Slice(roots, func(i, j int) bool { return roots[i].root < roots[j].root })
 	var errs []error
 	for _, rs := range roots {
-		entries, err := b.scanRoot(rs.root, rs.prune)
-		if err != nil {
+		if err := b.scanRootInto(rs.root, rs.prune, next); err != nil {
 			errs = append(errs, err)
-			continue
-		}
-		for path, entry := range entries {
-			next[path] = entry
 		}
 	}
 	old := b.snap
@@ -228,7 +234,10 @@ func (b *pollBackend) pollOnce() {
 	})
 	if !b.closed {
 		b.snap = next
+		b.nextSnap = old
+		clear(b.nextSnap)
 	}
+	b.rootBuf = roots[:0]
 	b.mu.Unlock()
 	for _, err := range errs {
 		b.reportError(err)

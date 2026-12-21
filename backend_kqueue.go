@@ -46,6 +46,8 @@ type kqueueBackend struct {
 	dirEntries map[string]map[string]bool
 	roots      map[string]pruneFunc
 	closed     bool
+	evBuf      []rawEvent
+	errBuf     []error
 }
 
 func newBackend() (backend, error) {
@@ -62,12 +64,12 @@ func newBackend() (backend, error) {
 	unix.CloseOnExec(pipe[1])
 	_ = unix.SetNonblock(pipe[0], true)
 	_ = unix.SetNonblock(pipe[1], true)
-	wakeChange := unix.Kevent_t{
+	wakeChange := [1]unix.Kevent_t{{
 		Ident:  uint64(pipe[0]),
 		Filter: unix.EVFILT_READ,
 		Flags:  unix.EV_ADD | unix.EV_ENABLE | unix.EV_CLEAR,
-	}
-	if _, err := unix.Kevent(kq, []unix.Kevent_t{wakeChange}, nil, nil); err != nil {
+	}}
+	if _, err := unix.Kevent(kq, wakeChange[:], nil, nil); err != nil {
 		_ = unix.Close(pipe[0])
 		_ = unix.Close(pipe[1])
 		_ = unix.Close(kq)
@@ -150,8 +152,8 @@ func (b *kqueueBackend) loop() {
 		if n == 0 {
 			continue
 		}
-		var outEvents []rawEvent
-		var errs []error
+		outEvents := b.evBuf[:0]
+		errs := b.errBuf[:0]
 		stop := false
 		b.mu.Lock()
 		for i := range n {
@@ -176,13 +178,20 @@ func (b *kqueueBackend) loop() {
 			}
 		}
 		b.mu.Unlock()
+		b.evBuf = outEvents
+		b.errBuf = errs
 		for _, err := range errs {
 			b.reportError(err)
 		}
 		if stop {
 			return
 		}
-		if !b.emitAll(outEvents) {
+		ok := b.emitAll(outEvents)
+		clear(outEvents)
+		clear(errs)
+		b.evBuf = outEvents[:0]
+		b.errBuf = errs[:0]
+		if !ok {
 			return
 		}
 	}
@@ -196,13 +205,13 @@ func (b *kqueueBackend) addNodeLocked(path string, isDir bool) error {
 	if err != nil {
 		return fmt.Errorf(errKqueueOpen, path, err)
 	}
-	change := unix.Kevent_t{
+	change := [1]unix.Kevent_t{{
 		Ident:  uint64(fd),
 		Filter: unix.EVFILT_VNODE,
 		Flags:  unix.EV_ADD | unix.EV_ENABLE | unix.EV_CLEAR,
 		Fflags: uint32(kqueueNodeMask),
-	}
-	if _, err := unix.Kevent(b.kq, []unix.Kevent_t{change}, nil, nil); err != nil {
+	}}
+	if _, err := unix.Kevent(b.kq, change[:], nil, nil); err != nil {
 		_ = unix.Close(fd)
 		return fmt.Errorf(errKqueueRegister, path, err)
 	}

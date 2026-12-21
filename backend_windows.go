@@ -13,6 +13,7 @@ import (
 	"sync"
 	"syscall"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"golang.org/x/sys/windows"
 )
@@ -20,6 +21,7 @@ import (
 const (
 	winWatchMask        = windows.FILE_NOTIFY_CHANGE_FILE_NAME | windows.FILE_NOTIFY_CHANGE_DIR_NAME | windows.FILE_NOTIFY_CHANGE_LAST_WRITE | windows.FILE_NOTIFY_CHANGE_SIZE | windows.FILE_NOTIFY_CHANGE_CREATION
 	winReadBufSize      = 64 * 1024
+	winPathScratchSlack = 64
 	winNotifyHeaderSize = 12
 	winNextOffsetSize   = 4
 	winActionSize       = 4
@@ -244,6 +246,7 @@ func (b *windowsBackend) runRoot(r *winRoot) {
 	defer windows.CloseHandle(ev)
 	ov := &windows.Overlapped{HEvent: ev}
 	buf := make([]byte, winReadBufSize)
+	scratch := make([]byte, 0, len(r.path)+winPathScratchSlack)
 	for {
 		_ = windows.ResetEvent(ev)
 		var retlen uint32
@@ -257,7 +260,7 @@ func (b *windowsBackend) runRoot(r *winRoot) {
 				b.reportError(ErrOverflow)
 				continue
 			}
-			if !b.processBuffer(r.path, buf[:retlen]) {
+			if !b.processBuffer(r.path, buf[:retlen], &scratch) {
 				return
 			}
 			continue
@@ -282,13 +285,13 @@ func (b *windowsBackend) runRoot(r *winRoot) {
 			b.reportError(ErrOverflow)
 			continue
 		}
-		if !b.processBuffer(r.path, buf[:n]) {
+		if !b.processBuffer(r.path, buf[:n], &scratch) {
 			return
 		}
 	}
 }
 
-func (b *windowsBackend) processBuffer(root string, buf []byte) bool {
+func (b *windowsBackend) processBuffer(root string, buf []byte, scratch *[]byte) bool {
 	type pendingRename struct {
 		path  string
 		isDir bool
@@ -302,8 +305,9 @@ func (b *windowsBackend) processBuffer(root string, buf []byte) bool {
 		if nameStart+int(nameLen) > len(buf) {
 			break
 		}
-		name := decodeUTF16(buf[nameStart : nameStart+int(nameLen)])
-		path := filepath.Join(root, name)
+		name := appendUTF16Path((*scratch)[:0], root, buf[nameStart:nameStart+int(nameLen)])
+		path := string(name)
+		*scratch = name[:0]
 		switch action {
 		case windows.FILE_ACTION_ADDED:
 			isDir := b.isOrAddDir(path, true)
@@ -357,9 +361,11 @@ func (b *windowsBackend) processBuffer(root string, buf []byte) bool {
 	return true
 }
 
-func decodeUTF16(b []byte) string {
-	var sb strings.Builder
-	sb.Grow(len(b))
+func appendUTF16Path(dst []byte, root string, b []byte) []byte {
+	dst = append(dst, root...)
+	if len(root) > 0 && root[len(root)-1] != pathSeparator[0] {
+		dst = append(dst, pathSeparator[0])
+	}
 	for i := 0; i+1 < len(b); i += winUTF16UnitSize {
 		u := binary.LittleEndian.Uint16(b[i:])
 		r := rune(u)
@@ -368,9 +374,9 @@ func decodeUTF16(b []byte) string {
 			r = utf16.DecodeRune(r, rune(u2))
 			i += winUTF16UnitSize
 		}
-		sb.WriteRune(r)
+		dst = utf8.AppendRune(dst, r)
 	}
-	return sb.String()
+	return dst
 }
 
 func (b *windowsBackend) isDir(path string) bool {
