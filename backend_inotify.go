@@ -148,7 +148,9 @@ func (b *inotifyBackend) loop() {
 	defer close(b.errs)
 	for {
 		if err := b.conn.Read(b.readOnce); err != nil {
-			if !errors.Is(err, os.ErrClosed) {
+			select {
+			case <-b.done:
+			default:
 				b.reportError(fmt.Errorf(errInotifyRead, err))
 			}
 			return

@@ -670,3 +670,19 @@ func TestADirectoryCreatedBeforeTheWatchAndWrittenAfterDoesNotReplayItsCreation(
 		return samePath(ev.Path, head)
 	})
 }
+
+func TestClosingReportsNoError(t *testing.T) {
+	dir := t.TempDir()
+	for range 50 {
+		w, err := New(WithPaths(Literal(dir) + "/*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		for err := range w.Errors() {
+			t.Fatalf("close reported %v", err)
+		}
+	}
+}
