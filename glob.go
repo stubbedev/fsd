@@ -636,53 +636,6 @@ func normalizeAbsPattern(alt, baseSlash string) (root string, segs []string) {
 	return root, segs
 }
 
-func relUnder(rootSlash, pathSlash string) (string, bool) {
-	if isWindows {
-		return relUnderEqualFold(rootSlash, pathSlash)
-	}
-	if pathSlash == rootSlash {
-		return "", true
-	}
-	if rootSlash == slashSep {
-		if strings.HasPrefix(pathSlash, slashSep) {
-			return pathSlash[1:], true
-		}
-		return "", false
-	}
-	if strings.HasSuffix(rootSlash, slashSep) {
-		if strings.HasPrefix(pathSlash, rootSlash) {
-			return pathSlash[len(rootSlash):], true
-		}
-		return "", false
-	}
-	if len(pathSlash) > len(rootSlash) && pathSlash[len(rootSlash)] == slashSep[0] && strings.HasPrefix(pathSlash, rootSlash) {
-		return pathSlash[len(rootSlash)+1:], true
-	}
-	return "", false
-}
-
-func relUnderEqualFold(rootSlash, pathSlash string) (string, bool) {
-	if len(pathSlash) == len(rootSlash) && strings.EqualFold(pathSlash, rootSlash) {
-		return "", true
-	}
-	if rootSlash == slashSep {
-		if strings.HasPrefix(pathSlash, slashSep) {
-			return pathSlash[1:], true
-		}
-		return "", false
-	}
-	if strings.HasSuffix(rootSlash, slashSep) {
-		if len(pathSlash) >= len(rootSlash) && strings.EqualFold(pathSlash[:len(rootSlash)], rootSlash) {
-			return pathSlash[len(rootSlash):], true
-		}
-		return "", false
-	}
-	if len(pathSlash) > len(rootSlash) && pathSlash[len(rootSlash)] == slashSep[0] && strings.EqualFold(pathSlash[:len(rootSlash)], rootSlash) {
-		return pathSlash[len(rootSlash)+1:], true
-	}
-	return "", false
-}
-
 type watchSpec struct {
 	rootSlash string
 	root      string
@@ -690,7 +643,7 @@ type watchSpec struct {
 }
 
 func (s *watchSpec) match(pathSlash string) bool {
-	rel, ok := relUnder(s.rootSlash, pathSlash)
+	rel, ok := relUnder(s.rootSlash, pathSlash, slashSep[0])
 	if !ok || rel == "" {
 		return false
 	}

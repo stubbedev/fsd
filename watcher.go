@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -261,7 +260,7 @@ func (w *Watcher) buildPrune(groups []*specGroup) pruneFunc {
 			}
 		}
 		for _, spec := range specs {
-			if rel, ok := relUnder(spec.rootSlash, dirSlash); ok {
+			if rel, ok := relUnder(spec.rootSlash, dirSlash, slashSep[0]); ok {
 				if rel == "" {
 					return false
 				}
@@ -270,7 +269,7 @@ func (w *Watcher) buildPrune(groups []*specGroup) pruneFunc {
 				}
 				continue
 			}
-			if _, ok := relUnder(dirSlash, spec.rootSlash); ok {
+			if _, ok := relUnder(dirSlash, spec.rootSlash, slashSep[0]); ok {
 				return false
 			}
 		}
@@ -344,23 +343,7 @@ func backendRoots(groups []*specGroup) map[string]struct{} {
 
 func coveredByAny(root string, roots []string) bool {
 	for _, other := range roots {
-		if other == root {
-			continue
-		}
-		if isWindows {
-			rel, err := filepath.Rel(other, root)
-			if err != nil {
-				continue
-			}
-			if rel == "." {
-				continue
-			}
-			if rel != ".." && !strings.HasPrefix(rel, ".."+pathSeparator) {
-				return true
-			}
-			continue
-		}
-		if isPathUnder(other, root) {
+		if rel, ok := relUnder(other, root, pathSep); ok && rel != "" {
 			return true
 		}
 	}

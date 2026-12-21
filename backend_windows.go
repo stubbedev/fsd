@@ -363,8 +363,8 @@ func (b *windowsBackend) processBuffer(root string, buf []byte, scratch *[]byte)
 
 func appendUTF16Path(dst []byte, root string, b []byte) []byte {
 	dst = append(dst, root...)
-	if len(root) > 0 && root[len(root)-1] != pathSeparator[0] {
-		dst = append(dst, pathSeparator[0])
+	if len(root) > 0 && root[len(root)-1] != pathSep {
+		dst = append(dst, pathSep)
 	}
 	for i := 0; i+1 < len(b); i += winUTF16UnitSize {
 		u := binary.LittleEndian.Uint16(b[i:])
@@ -425,7 +425,7 @@ func (b *windowsBackend) renameDir(newPath, oldPath string) {
 	newClean := filepath.Clean(newPath)
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	prefix := oldClean + pathSeparator
+	prefix := oldClean + string(pathSep)
 	moved := make(map[string]struct{})
 	for dir := range b.dirs {
 		if dir == oldClean || strings.HasPrefix(dir, prefix) {

@@ -317,8 +317,8 @@ func (b *inotifyBackend) joinPathLocked(dir string, name []byte) string {
 		return dir
 	}
 	b.pathBuf = append(b.pathBuf[:0], dir...)
-	if dir[len(dir)-1] != pathSeparator[0] {
-		b.pathBuf = append(b.pathBuf, pathSeparator[0])
+	if dir[len(dir)-1] != pathSep {
+		b.pathBuf = append(b.pathBuf, pathSep)
 	}
 	b.pathBuf = append(b.pathBuf, name...)
 	return string(b.pathBuf)
