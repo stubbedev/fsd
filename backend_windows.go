@@ -234,7 +234,7 @@ func (b *windowsBackend) complete(key uintptr, n uint32, ioErr error) {
 	r.active ^= 1
 	if err := r.read(); err != nil {
 		bt.fail(err)
-		b.cancelLocked(r)
+		b.releaseLocked(r)
 	}
 	prune := r.prune
 	b.mu.Unlock()
