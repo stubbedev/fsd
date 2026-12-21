@@ -642,3 +642,31 @@ func TestAPatternBehindASymlinkInsideAWatchedDirectoryIsSeen(t *testing.T) {
 		})
 	}
 }
+
+func TestADirectoryCreatedBeforeTheWatchAndWrittenAfterDoesNotReplayItsCreation(t *testing.T) {
+	gitDir := filepath.Join(t.TempDir(), ".git")
+	for _, dir := range []string{filepath.Join(gitDir, "refs", "heads"), filepath.Join(gitDir, "objects", "ab")} {
+		if err := os.MkdirAll(dir, testDirPerm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w, err := New(WithPaths(Literal(gitDir)+"/*", Literal(filepath.Join(gitDir, "refs"))+"/*", Literal(filepath.Join(gitDir, "refs", "heads"))+"/*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	if err := os.WriteFile(filepath.Join(gitDir, "objects", "ab", "cd"), nil, testFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	head := filepath.Join(gitDir, "HEAD")
+	if err := os.WriteFile(head, []byte("ref: refs/heads/main\n"), testFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	objects := filepath.Join(gitDir, "objects")
+	waitForEvent(t, w, testEventTimeout, func(ev Event) bool {
+		if isPathUnder(objects, ev.Path) {
+			t.Fatalf("a directory that existed before the watch was reported: %+v", ev)
+		}
+		return samePath(ev.Path, head)
+	})
+}

@@ -452,32 +452,41 @@ func (b *fseventsBackend) process() {
 			continue
 		}
 		path, root, ok := translate(roots, rec.path)
-		if !ok || rec.id <= root.startID || predates(path, rec.flags, root) {
+		if !ok || rec.id <= root.startID {
 			continue
 		}
-		b.classify(path, rec.flags, root.prune, bt)
+		b.classify(path, withoutHistory(path, rec.flags, root), root.prune, bt)
 	}
 	clear(b.records)
 	b.records = b.records[:0]
 	b.deliver(bt)
 }
 
-func predates(path string, flags uint32, root *fseventsRoot) bool {
+func withoutHistory(path string, flags uint32, root *fseventsRoot) uint32 {
 	if flags&(fseventsItemCreated|fseventsItemModified|fseventsItemRenamed) == 0 {
-		return false
+		return flags
 	}
 	if time.Now().UnixNano()-root.start > int64(fseventsHistoryWindow) {
-		return false
+		return flags
 	}
 	var st unix.Stat_t
 	if err := unix.Lstat(path, &st); err != nil {
-		return false
+		return flags
 	}
-	changed := max(st.Mtim.Nano(), st.Ctim.Nano())
-	if root.coarse {
-		return changed/int64(time.Second) < root.start/int64(time.Second)
+	if root.predates(st.Btim.Nano()) {
+		flags &^= fseventsItemCreated
 	}
-	return changed < root.start
+	if root.predates(max(st.Mtim.Nano(), st.Ctim.Nano())) {
+		flags &^= fseventsItemModified | fseventsItemRenamed
+	}
+	return flags
+}
+
+func (r *fseventsRoot) predates(changed int64) bool {
+	if r.coarse {
+		return changed/int64(time.Second) < r.start/int64(time.Second)
+	}
+	return changed < r.start
 }
 
 func translate(roots []fseventsRoot, reported string) (string, *fseventsRoot, bool) {
