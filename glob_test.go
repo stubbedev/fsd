@@ -3,6 +3,7 @@ package fsd
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -191,4 +192,32 @@ func TestWatchSpecRoots(t *testing.T) {
 			t.Fatal("should not match outside static root")
 		}
 	})
+}
+
+func TestNormalizeAbsPattern(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		pattern  string
+		base     string
+		wantRoot string
+		wantSegs []string
+	}{
+		{name: "posix absolute", pattern: "/x/y", base: "/b", wantRoot: "/", wantSegs: []string{"x", "y"}},
+		{name: "posix relative", pattern: "x/y", base: "/b", wantRoot: "/", wantSegs: []string{"b", "x", "y"}},
+		{name: "posix parent", pattern: "../x", base: "/b/c", wantRoot: "/", wantSegs: []string{"b", "x"}},
+		{name: "drive absolute", pattern: "C:/x/y", base: "D:/b", wantRoot: "C:/", wantSegs: []string{"x", "y"}},
+		{name: "drive relative to base", pattern: "x", base: "C:/b", wantRoot: "C:/", wantSegs: []string{"b", "x"}},
+		{name: "drive root", pattern: "C:/", base: "/b", wantRoot: "C:/"},
+		{name: "base drive root", pattern: "x", base: "C:/", wantRoot: "C:/", wantSegs: []string{"x"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root, segs := normalizeAbsPattern(tc.pattern, tc.base)
+			if root != tc.wantRoot || !slices.Equal(segs, tc.wantSegs) {
+				t.Fatalf("normalizeAbsPattern(%q, %q) = (%q, %q), want (%q, %q)", tc.pattern, tc.base, root, segs, tc.wantRoot, tc.wantSegs)
+			}
+		})
+	}
 }

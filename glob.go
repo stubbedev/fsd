@@ -549,41 +549,26 @@ func firstBraceGroup(pattern string) (open, closeIdx int, parts []string) {
 
 const (
 	windowsDriveColonLen = 2
-	windowsDriveAbsLen   = 3
+	driveColon           = ':'
 	asciiLowerA          = 'a'
 	asciiLowerZ          = 'z'
 	asciiUpperA          = 'A'
 	asciiUpperZ          = 'Z'
 )
 
-func isAbsSlash(p string) bool {
-	if strings.HasPrefix(p, slashSep) {
-		return true
-	}
-	return len(p) >= windowsDriveAbsLen && isAlpha(p[0]) && p[1] == ':' && p[2] == '/'
-}
-
 func isAlpha(b byte) bool {
 	return (b >= asciiLowerA && b <= asciiLowerZ) || (b >= asciiUpperA && b <= asciiUpperZ)
 }
 
-func splitAbsSlash(p string) (root string, segs []string) {
-	if strings.HasPrefix(p, slashSep) {
-		root = slashSep
-		p = p[1:]
-	} else if len(p) >= windowsDriveAbsLen && isAlpha(p[0]) && p[1] == ':' && p[2] == '/' {
-		root = p[:windowsDriveAbsLen]
-		p = p[windowsDriveAbsLen:]
-	} else if len(p) >= windowsDriveColonLen && isAlpha(p[0]) && p[1] == ':' {
-		root = p[:windowsDriveColonLen] + slashSep
-		p = ""
+func cutAbsRoot(p string) (root, rest string) {
+	switch {
+	case strings.HasPrefix(p, slashSep):
+		return slashSep, p[len(slashSep):]
+	case len(p) >= windowsDriveColonLen && isAlpha(p[0]) && p[1] == driveColon:
+		return p[:windowsDriveColonLen] + slashSep, strings.TrimPrefix(p[windowsDriveColonLen:], slashSep)
+	default:
+		return "", p
 	}
-	for s := range strings.SplitSeq(p, slashSep) {
-		if s != "" {
-			segs = append(segs, s)
-		}
-	}
-	return root, segs
 }
 
 func joinAbsSlash(root string, segs []string) string {
@@ -614,14 +599,12 @@ func normalizeAbsPattern(alt, baseSlash string) (root string, segs []string) {
 	if isWindows {
 		alt = strings.ReplaceAll(alt, backslashSep, slashSep)
 	}
-	baseRoot, baseSegs := splitAbsSlash(baseSlash)
-	if isAbsSlash(alt) {
-		root, _ = splitAbsSlash(alt)
-	} else {
-		root = baseRoot
-		segs = append([]string(nil), baseSegs...)
+	root, rest := cutAbsRoot(alt)
+	if root == "" {
+		root, rest = cutAbsRoot(baseSlash)
+		rest += slashSep + alt
 	}
-	for s := range strings.SplitSeq(alt, slashSep) {
+	for s := range strings.SplitSeq(rest, slashSep) {
 		switch s {
 		case "", currentDirSeg:
 			continue
