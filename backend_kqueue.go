@@ -16,13 +16,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const exactFlush = true
+
 const nestRoots = false
 
 const (
 	kqueueEventBufSize = 128
 	kqueueMaxPending   = 256
 	kqueueReadDirChunk = 256
-	kqueueWakeByte     = byte(0)
 	kqueueWakeBufSize  = 64
 	kqueueNodeMask     = unix.NOTE_WRITE | unix.NOTE_EXTEND | unix.NOTE_DELETE | unix.NOTE_RENAME | unix.NOTE_REVOKE
 	kqueueGoneMask     = unix.NOTE_DELETE | unix.NOTE_RENAME | unix.NOTE_REVOKE
@@ -35,6 +36,11 @@ const (
 	errKqueueRegister  = "register vnode watch %q: %w"
 	errKqueueKevent    = "wait for kqueue events: %w"
 	errKqueueReadDir   = "read watched directory %q: %w"
+)
+
+var (
+	kqueueWakeMsg = []byte{0}
+	kqueueNoWait  unix.Timespec
 )
 
 type kqueueEntry struct {
@@ -80,6 +86,9 @@ type kqueueBackend struct {
 	closed     bool
 	changes    []unix.Kevent_t
 	closing    []int
+	pulled     bool
+	pullEvents []unix.Kevent_t
+	flushes    []chan struct{}
 	wakeBuf    []byte
 	receipts   []unix.Kevent_t
 	dirStack   []*kqueueNode
@@ -90,7 +99,7 @@ type kqueueBackend struct {
 	ignorePath func(path string)
 }
 
-func newBackend(kernelHints) (backend, error) {
+func newBackend(hints kernelHints) (backend, error) {
 	kq, err := unix.Kqueue()
 	if err != nil {
 		return nil, fmt.Errorf(errKqueueCreate, err)
@@ -131,14 +140,19 @@ func newBackend(kernelHints) (backend, error) {
 	}
 	b.adoptFile = func(path string) { b.loopBatch.add(path, Create, false) }
 	b.adoptDir = func(path string) { b.loopBatch.add(path, Create, true) }
-	b.wg.Go(b.loop)
+	if hints.flushOnly() {
+		b.pulled = true
+		b.pullEvents = make([]unix.Kevent_t, kqueueEventBufSize)
+	} else {
+		b.wg.Go(b.loop)
+	}
 	return b, nil
 }
 
 func (b *kqueueBackend) close() error {
 	b.closeOnce.Do(func() {
 		close(b.done)
-		_, _ = unix.Write(b.wakeW, []byte{kqueueWakeByte})
+		_, _ = unix.Write(b.wakeW, kqueueWakeMsg)
 		b.wg.Wait()
 		b.mu.Lock()
 		b.closed = true
@@ -160,43 +174,119 @@ func (b *kqueueBackend) loop() {
 	defer close(b.out)
 	defer close(b.errs)
 	events := make([]unix.Kevent_t, kqueueEventBufSize)
-	bt := &b.loopBatch
 	for {
-		n, err := unix.Kevent(b.kq, nil, events, nil)
+		n, err := b.wait(events, nil)
+		if err != nil {
+			b.reportError(err)
+			return
+		}
+		if !b.handle(events[:n]) {
+			return
+		}
+		flushes := b.takeFlushes()
+		if len(flushes) == 0 {
+			continue
+		}
+		if err := b.drain(events); err != nil {
+			if !errors.Is(err, ErrClosed) {
+				b.reportError(err)
+			}
+			return
+		}
+		for _, flushed := range flushes {
+			close(flushed)
+		}
+	}
+}
+
+func (b *kqueueBackend) drain(events []unix.Kevent_t) error {
+	for {
+		n, err := b.wait(events, &kqueueNoWait)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return nil
+		}
+		if !b.handle(events[:n]) {
+			return ErrClosed
+		}
+	}
+}
+
+func (b *kqueueBackend) wait(events []unix.Kevent_t, timeout *unix.Timespec) (int, error) {
+	for {
+		n, err := unix.Kevent(b.kq, nil, events, timeout)
 		if errors.Is(err, unix.EINTR) {
 			continue
 		}
 		if err != nil {
-			b.reportError(fmt.Errorf(errKqueueKevent, err))
-			return
+			return 0, fmt.Errorf(errKqueueKevent, err)
 		}
-		b.mu.Lock()
-		for i := range n {
-			ev := &events[i]
-			fd := int(ev.Ident) //nolint:gosec // idents are file descriptors
-			if fd == b.wakeR {
-				if b.drainWakeLocked() {
-					b.mu.Unlock()
-					return
-				}
-				continue
+		return n, nil
+	}
+}
+
+func (b *kqueueBackend) handle(events []unix.Kevent_t) bool {
+	bt := &b.loopBatch
+	b.mu.Lock()
+	for i := range events {
+		ev := &events[i]
+		fd := int(ev.Ident) //nolint:gosec // idents are file descriptors
+		if fd == b.wakeR {
+			if b.drainWakeLocked() {
+				b.mu.Unlock()
+				return false
 			}
-			node := b.nodes[fd]
-			if node == nil {
-				continue
-			}
-			if node.entries != nil {
-				b.dirEventLocked(node, uint32(ev.Fflags), bt) //nolint:unconvert // Fflags differs in width across BSDs
-			} else {
-				b.fileEventLocked(node, uint32(ev.Fflags), bt) //nolint:unconvert // Fflags differs in width across BSDs
-			}
+			continue
 		}
-		b.flushChangesLocked(bt)
-		b.closePendingLocked()
+		node := b.nodes[fd]
+		if node == nil {
+			continue
+		}
+		if node.entries != nil {
+			b.dirEventLocked(node, uint32(ev.Fflags), bt) //nolint:unconvert // Fflags differs in width across BSDs
+		} else {
+			b.fileEventLocked(node, uint32(ev.Fflags), bt) //nolint:unconvert // Fflags differs in width across BSDs
+		}
+	}
+	b.flushChangesLocked(bt)
+	b.closePendingLocked()
+	b.mu.Unlock()
+	return b.deliver(bt)
+}
+
+func (b *kqueueBackend) takeFlushes() []chan struct{} {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	flushes := b.flushes
+	b.flushes = nil
+	return flushes
+}
+
+func (b *kqueueBackend) flush() error {
+	if b.pulled {
+		select {
+		case <-b.done:
+			return ErrClosed
+		default:
+		}
+		return b.drain(b.pullEvents)
+	}
+	flushed := make(chan struct{})
+	b.mu.Lock()
+	if b.closed {
 		b.mu.Unlock()
-		if !b.deliver(bt) {
-			return
-		}
+		return ErrClosed
+	}
+	b.flushes = append(b.flushes, flushed)
+	_, _ = unix.Write(b.wakeW, kqueueWakeMsg)
+	b.mu.Unlock()
+	select {
+	case <-flushed:
+		return nil
+	case <-b.done:
+		return ErrClosed
 	}
 }
 
@@ -223,7 +313,7 @@ func (b *kqueueBackend) closePendingLocked() {
 
 func (b *kqueueBackend) wakeLoopLocked() {
 	if len(b.closing) > 0 {
-		_, _ = unix.Write(b.wakeW, []byte{kqueueWakeByte})
+		_, _ = unix.Write(b.wakeW, kqueueWakeMsg)
 	}
 }
 

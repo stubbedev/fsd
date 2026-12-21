@@ -489,3 +489,126 @@ func TestAMissingPathAddedToAWatchedDirectoryIsSeenWhenCreated(t *testing.T) {
 	}
 	waitForEvent(t, w, testEventTimeout, func(ev Event) bool { return ev.Kind == Modify && samePath(ev.Path, target) })
 }
+
+func TestFlushHandsOverEveryChangeMadeBeforeIt(t *testing.T) {
+	dir := t.TempDir()
+	w, err := New(WithPaths(Literal(dir) + "/*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	const files = 50
+	created := make(map[string]bool, files)
+	for i := range files {
+		path := filepath.Join(dir, strconv.Itoa(i))
+		if err := os.WriteFile(path, []byte("x"), testFilePerm); err != nil {
+			t.Fatal(err)
+		}
+		created[path] = false
+	}
+	seen := func(ev Event) {
+		if ev.Kind == Create {
+			created[ev.Path] = true
+		}
+	}
+	missing := func() int {
+		count := 0
+		for _, ok := range created {
+			if !ok {
+				count++
+			}
+		}
+		return count
+	}
+	if err := w.Flush(seen); err != nil {
+		t.Fatal(err)
+	}
+	if exactFlush {
+		if n := missing(); n > 0 {
+			t.Fatalf("flush handed over %d of %d creations made before it", files-n, files)
+		}
+		return
+	}
+	deadline := time.Now().Add(testEventTimeout)
+	for missing() > 0 && time.Now().Before(deadline) {
+		if err := w.Flush(seen); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := missing(); n > 0 {
+		t.Fatalf("flush handed over %d of %d creations", files-n, files)
+	}
+}
+
+func TestFlushAfterCloseFails(t *testing.T) {
+	w, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Flush(func(Event) {}); !errors.Is(err, ErrClosed) {
+		t.Fatalf("flush after close = %v, want ErrClosed", err)
+	}
+}
+
+func TestAFlushOnlyWatcherHandsOverChangesOnlyThroughFlush(t *testing.T) {
+	dir := t.TempDir()
+	w, err := New(WithPaths(Literal(dir)+"/*"), WithFlushOnly())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	file := filepath.Join(dir, "a")
+	if err := os.WriteFile(file, []byte("1"), testFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ev := <-w.Events():
+		t.Fatalf("a flush-only watcher delivered %+v without a flush", ev)
+	case <-time.After(testSettleTime):
+	}
+	var got []Event
+	deadline := time.Now().Add(testEventTimeout)
+	for len(got) == 0 && time.Now().Before(deadline) {
+		if err := w.Flush(func(ev Event) { got = append(got, ev) }); err != nil {
+			t.Fatal(err)
+		}
+		if exactFlush && len(got) == 0 {
+			t.Fatal("flush handed over nothing for a change made before it")
+		}
+	}
+	if len(got) == 0 || got[0].Kind != Create || !samePath(got[0].Path, file) {
+		t.Fatalf("flushed %+v, want the creation of %s", got, file)
+	}
+}
+
+func TestAFlushOnlyWatcherReportsAnOverflowOnFlush(t *testing.T) {
+	if !exactFlush {
+		t.Skip("FSEvents hands changes over in batches of its own, so how many queue up between flushes is not fixed")
+	}
+	dir := t.TempDir()
+	const buffer = 4
+	w, err := New(WithPaths(Literal(dir)+"/*"), WithFlushOnly(), WithBuffer(buffer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	writeFiles(t, dir, 4*buffer)
+	count := 0
+	if err := w.Flush(func(Event) { count++ }); err != nil {
+		t.Fatal(err)
+	}
+	if count != buffer {
+		t.Fatalf("flushed %d events, want the %d that fit", count, buffer)
+	}
+	select {
+	case err := <-w.Errors():
+		if !errors.Is(err, ErrOverflow) {
+			t.Fatalf("error = %v, want ErrOverflow", err)
+		}
+	default:
+		t.Fatal("an overflow past the buffer was not reported by the time flush returned")
+	}
+}

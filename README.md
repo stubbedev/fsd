@@ -75,6 +75,32 @@ _ = w.Remove("assets/**/*.{png,svg}")
 that is already watched is a no-op. Calling either after `Close` returns an
 error matching `fsd.ErrClosed`.
 
+### Flushing
+
+```go
+err := w.Flush(func(ev fsd.Event) { handle(ev) })
+```
+
+`Flush` collects every change the OS has recorded so far and hands each
+pending event to the callback, in order, before it returns; debounced events
+are handed over without waiting for the quiet period. A program that must
+know the state of the disk at a point in time calls `Flush` instead of
+waiting for events to arrive. An overflow it causes is already on `Errors()`
+when it returns. The callback must not call `Flush`.
+
+On Linux, the BSDs, Windows and the polling backend the hand-over is exact:
+every change made before the call is included. On macOS `Flush` asks the
+FSEvents daemon for what it has seen, which can lag the kernel by a few
+milliseconds.
+
+A program that only needs the disk state at the moments it asks, such as a
+language server checking for edits before it answers a request, creates its
+watcher with `WithFlushOnly()`. No goroutine then reads the OS while it is
+idle: the kernel queues changes and `Flush` reads them, so a busy directory
+costs the process nothing until it calls `Flush`. A kernel queue that fills up
+in the meantime is reported as `ErrOverflow`. macOS has no kernel queue to
+read from, so there FSEvents still delivers into the watcher's buffer.
+
 ### Errors
 
 Draining `Errors()` is optional. Errors never hold up event delivery: when the
@@ -101,6 +127,7 @@ goroutine that reads `Events()`.
 | `WithDebounce(d)` | Coalesce repeated events of the same kind and path within `d` |
 | `WithInitialEvents()` | Emit `Create` events for paths that already match when registered |
 | `WithBuffer(n)` | Events queued for a busy consumer before `ErrOverflow` (default 16384) |
+| `WithFlushOnly()` | Read changes from the OS only inside `Flush`; `Events()` stays empty |
 
 ## Patterns
 

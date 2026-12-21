@@ -609,6 +609,9 @@ func joinAbsSlash(root string, segs []string) string {
 
 func Literal(path string) string {
 	slash := filepath.ToSlash(path)
+	if !strings.ContainsAny(slash, literalEscapes) {
+		return slash
+	}
 	var b strings.Builder
 	b.Grow(len(slash) + len(slash)/8)
 	for i := range len(slash) {

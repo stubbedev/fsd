@@ -14,6 +14,8 @@ import (
 	"time"
 )
 
+const exactFlush = true
+
 const nestRoots = true
 
 const (
@@ -45,6 +47,7 @@ type pollBackend struct {
 	known  pollSnapshot
 	closed bool
 
+	scanMu   sync.Mutex
 	snap     pollSnapshot
 	next     pollSnapshot
 	knownBuf pollSnapshot
@@ -52,7 +55,7 @@ type pollBackend struct {
 	loopBuf  batch
 }
 
-func newBackend(kernelHints) (backend, error) {
+func newBackend(hints kernelHints) (backend, error) {
 	b := &pollBackend{
 		sink:     newSink(),
 		roots:    make(rootSet),
@@ -61,7 +64,9 @@ func newBackend(kernelHints) (backend, error) {
 		next:     make(pollSnapshot),
 		knownBuf: make(pollSnapshot),
 	}
-	b.wg.Go(b.loop)
+	if !hints.flushOnly() {
+		b.wg.Go(b.loop)
+	}
 	return b, nil
 }
 
@@ -167,7 +172,7 @@ func (b *pollBackend) loop() {
 	for {
 		select {
 		case <-ticker.C:
-			if !b.pollOnce() {
+			if !b.scan() {
 				return
 			}
 		case <-b.done:
@@ -187,7 +192,25 @@ func (b *pollBackend) takeRoots() []pollRoot {
 	return roots
 }
 
-func (b *pollBackend) pollOnce() bool {
+func (b *pollBackend) flush() error {
+	select {
+	case <-b.done:
+		return ErrClosed
+	default:
+	}
+	if !b.scan() {
+		return ErrClosed
+	}
+	return nil
+}
+
+func (b *pollBackend) scan() bool {
+	b.scanMu.Lock()
+	defer b.scanMu.Unlock()
+	return b.scanLocked()
+}
+
+func (b *pollBackend) scanLocked() bool {
 	roots := b.takeRoots()
 	b.rootBuf = roots
 	bt := &b.loopBuf

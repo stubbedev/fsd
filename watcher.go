@@ -22,6 +22,7 @@ const (
 	errWatchRootMsg   = "watch %q: %w"
 	errRestoreRootMsg = "restore watch %q: %w"
 	errScanInitialMsg = "scan initial path %q: %w"
+	errFlushMsg       = "flush pending changes: %w"
 	eventChanSize     = 64
 )
 
@@ -38,6 +39,7 @@ type Watcher struct {
 	filter    func(Event) bool
 	debounce  time.Duration
 	initial   bool
+	onFlush   bool
 	limit     int
 
 	be      backend
@@ -55,6 +57,11 @@ type Watcher struct {
 	plan        *rootPlan
 	droppedErrs atomic.Uint64
 	wg          sync.WaitGroup
+
+	flushMu   sync.Mutex
+	flushReq  chan []Event
+	flushResp chan []Event
+	flushBuf  []Event
 }
 
 func New(opts ...Option) (*Watcher, error) {
@@ -103,6 +110,7 @@ func newWatcher(openBackend func(kernelHints) (backend, error), opts ...Option) 
 		filter:     cfg.filter,
 		debounce:   cfg.debounce,
 		initial:    cfg.initial,
+		onFlush:    cfg.onFlush,
 		limit:      cfg.buffer,
 		out:        make(chan Event, min(cfg.buffer, eventChanSize)),
 		errs:       make(chan error, defaultErrorBuffer),
@@ -111,6 +119,8 @@ func newWatcher(openBackend func(kernelHints) (backend, error), opts ...Option) 
 		index:      newSpecIndex(),
 		registered: make(map[string]struct{}),
 		plan:       newRootPlan(nestRoots),
+		flushReq:   make(chan []Event),
+		flushResp:  make(chan []Event),
 	}
 	w.pruneFn = w.prune
 	if w.be, err = openBackend(w); err != nil {
@@ -214,6 +224,31 @@ func (w *Watcher) Remove(patterns ...string) error {
 	return nil
 }
 
+func (w *Watcher) Flush(handle func(Event)) error {
+	w.flushMu.Lock()
+	defer w.flushMu.Unlock()
+	if err := w.be.flush(); err != nil {
+		return fmt.Errorf(errFlushMsg, err)
+	}
+	select {
+	case w.flushReq <- w.flushBuf[:0]:
+	case <-w.done:
+		return fmt.Errorf(errFlushMsg, ErrClosed)
+	}
+	var pending []Event
+	select {
+	case pending = <-w.flushResp:
+	case <-w.done:
+		return fmt.Errorf(errFlushMsg, ErrClosed)
+	}
+	for _, ev := range pending {
+		handle(ev)
+	}
+	clear(pending)
+	w.flushBuf = pending[:0]
+	return nil
+}
+
 func (w *Watcher) Close() error {
 	w.opMu.Lock()
 	if w.closed {
@@ -276,6 +311,8 @@ func (w *Watcher) watchesFile(path string) bool {
 }
 
 func (w *Watcher) reportsModify() bool { return w.kinds.has(Modify) }
+
+func (w *Watcher) flushOnly() bool { return w.onFlush }
 
 func sortedKeys[V any](m map[string]V) []string {
 	keys := make([]string, 0, len(m))
@@ -457,13 +494,17 @@ func (w *Watcher) pump() {
 	eventsCh := w.be.events()
 	errorsCh := w.be.errors()
 	c := &coalescer{debounce: w.debounce, index: make(map[pendingKey]int)}
-	q := &eventQueue{limit: w.limit - cap(w.out)}
+	deliver, held := w.out, w.limit-cap(w.out)
+	if w.onFlush {
+		deliver, held = nil, w.limit
+	}
+	q := &eventQueue{limit: held}
 	overflowed := false
 	var dropErr *DroppedErrorsError
 	enqueue := func(ev Event) {
 		if q.len() == 0 {
 			select {
-			case w.out <- ev:
+			case deliver <- ev:
 				return
 			default:
 			}
@@ -471,6 +512,13 @@ func (w *Watcher) pump() {
 		if !q.push(ev) {
 			overflowed = true
 		}
+	}
+	backendError := func(err error) {
+		if errors.Is(err, ErrOverflow) {
+			overflowed = true
+			return
+		}
+		w.reportError(err)
 	}
 	handle := func(raw rawEvent) {
 		ev, ok := w.translate(raw)
@@ -488,7 +536,7 @@ func (w *Watcher) pump() {
 		var out chan<- Event
 		var next Event
 		if q.len() > 0 {
-			out = w.out
+			out = deliver
 			next = q.items[q.head]
 		}
 		var overflowCh chan<- error
@@ -518,11 +566,7 @@ func (w *Watcher) pump() {
 				errorsCh = nil
 				continue
 			}
-			if errors.Is(err, ErrOverflow) {
-				overflowed = true
-				continue
-			}
-			w.reportError(err)
+			backendError(err)
 		case overflowCh <- ErrOverflow:
 			overflowed = false
 		case dropCh <- dropErr:
@@ -535,6 +579,54 @@ func (w *Watcher) pump() {
 				enqueue(ev)
 			}
 			c.reset()
+		case pending := <-w.flushReq:
+			for drained := false; !drained; {
+				select {
+				case raw, ok := <-eventsCh:
+					if !ok {
+						eventsCh = nil
+						continue
+					}
+					handle(raw)
+				case err, ok := <-errorsCh:
+					if !ok {
+						errorsCh = nil
+						continue
+					}
+					backendError(err)
+				case raw := <-w.inject:
+					handle(raw)
+				default:
+					drained = true
+				}
+			}
+			for _, ev := range c.entries {
+				enqueue(ev)
+			}
+			c.reset()
+			for collected := false; !collected; {
+				select {
+				case ev := <-w.out:
+					pending = append(pending, ev)
+				default:
+					collected = true
+				}
+			}
+			for ; q.len() > 0; q.pop() {
+				pending = append(pending, q.items[q.head])
+			}
+			if overflowed {
+				select {
+				case w.errs <- ErrOverflow:
+					overflowed = false
+				default:
+				}
+			}
+			select {
+			case w.flushResp <- pending:
+			case <-w.done:
+				return
+			}
 		case <-w.done:
 			return
 		}

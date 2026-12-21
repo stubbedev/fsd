@@ -12,10 +12,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
+
+const exactFlush = true
 
 const nestRoots = false
 
@@ -45,8 +48,16 @@ type inotifyBackend struct {
 	sink
 	fd        int
 	file      *os.File
+	conn      syscall.RawConn
 	closeOnce sync.Once
 	wg        sync.WaitGroup
+
+	readMu   sync.Mutex
+	readBuf  []byte
+	loopErr  error
+	flushErr error
+	readOnce func(fd uintptr) bool
+	drain    func(fd uintptr)
 
 	hints      kernelHints
 	mu         sync.Mutex
@@ -89,11 +100,19 @@ func newBackend(hints kernelHints) (backend, error) {
 	if err != nil {
 		return nil, fmt.Errorf(errInotifyCreateBase, err)
 	}
+	file := os.NewFile(uintptr(fd), inotifyFileName)
+	conn, err := file.SyscallConn()
+	if err != nil {
+		_ = file.Close()
+		return nil, fmt.Errorf(errInotifyCreateBase, err)
+	}
 	b := &inotifyBackend{
 		sink:       newSink(),
 		hints:      hints,
 		fd:         fd,
-		file:       os.NewFile(uintptr(fd), inotifyFileName),
+		file:       file,
+		conn:       conn,
+		readBuf:    make([]byte, inotifyReadBufSize),
 		wdToPath:   make(map[int32]inotifyTarget),
 		pathToWd:   make(map[string]inotifyWatch),
 		roots:      make(rootSet),
@@ -104,7 +123,11 @@ func newBackend(hints kernelHints) (backend, error) {
 	}
 	b.adoptFile = func(dir string, name []byte) { b.loopBatch.add(b.joinPathLocked(dir, name), Create, false) }
 	b.adoptDir = func(path string) { b.loopBatch.add(path, Create, true) }
-	b.wg.Go(b.loop)
+	b.readOnce = b.readAvailable
+	b.drain = b.drainAvailable
+	if !hints.flushOnly() {
+		b.wg.Go(b.loop)
+	}
 	return b, nil
 }
 
@@ -123,16 +146,72 @@ func (b *inotifyBackend) close() error {
 func (b *inotifyBackend) loop() {
 	defer close(b.out)
 	defer close(b.errs)
-	buf := make([]byte, inotifyReadBufSize)
 	for {
-		n, err := b.file.Read(buf)
-		if err != nil {
+		if err := b.conn.Read(b.readOnce); err != nil {
 			if !errors.Is(err, os.ErrClosed) {
 				b.reportError(fmt.Errorf(errInotifyRead, err))
 			}
 			return
 		}
-		if !b.process(buf[:n]) {
+		if b.loopErr != nil {
+			if !errors.Is(b.loopErr, ErrClosed) {
+				b.reportError(b.loopErr)
+			}
+			return
+		}
+	}
+}
+
+func (b *inotifyBackend) readAvailable(fd uintptr) bool {
+	b.readMu.Lock()
+	defer b.readMu.Unlock()
+	n, err := b.readLocked(fd)
+	switch {
+	case errors.Is(err, unix.EAGAIN):
+		return false
+	case err != nil:
+		b.loopErr = err
+	case !b.process(b.readBuf[:n]):
+		b.loopErr = ErrClosed
+	}
+	return true
+}
+
+func (b *inotifyBackend) readLocked(fd uintptr) (int, error) {
+	for {
+		n, err := unix.Read(int(fd), b.readBuf)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil && !errors.Is(err, unix.EAGAIN) {
+			return 0, fmt.Errorf(errInotifyRead, err)
+		}
+		return n, err
+	}
+}
+
+func (b *inotifyBackend) flush() error {
+	b.readMu.Lock()
+	defer b.readMu.Unlock()
+	b.flushErr = nil
+	if err := b.conn.Control(b.drain); err != nil {
+		return ErrClosed
+	}
+	return b.flushErr
+}
+
+func (b *inotifyBackend) drainAvailable(fd uintptr) {
+	for {
+		n, err := b.readLocked(fd)
+		if errors.Is(err, unix.EAGAIN) {
+			return
+		}
+		if err != nil {
+			b.flushErr = err
+			return
+		}
+		if !b.process(b.readBuf[:n]) {
+			b.flushErr = ErrClosed
 			return
 		}
 	}

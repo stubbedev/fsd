@@ -4,6 +4,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -77,6 +79,15 @@ func (f *fakeBackend) unwatch(root string) {
 }
 
 func (f *fakeBackend) events() <-chan rawEvent { return f.eventsCh }
+
+func (f *fakeBackend) flush() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closedFlag {
+		return ErrClosed
+	}
+	return nil
+}
 
 func (f *fakeBackend) errors() <-chan error { return f.errsCh }
 
@@ -471,5 +482,70 @@ func TestWatcherRollbackRestoresRetainedPrune(t *testing.T) {
 	fb.mu.Unlock()
 	if !prune(filepath.Join(rootA, "y")) {
 		t.Fatal("retained root kept the prune of the failed Add")
+	}
+}
+
+func TestFlushHandsOverQueuedEventsInOrder(t *testing.T) {
+	base := t.TempDir()
+	fb := newFakeBackend()
+	const buffer = 8
+	w := newFakeWatcher(t, base, fb, WithPaths("**"), WithBuffer(buffer))
+	paths := make([]string, buffer)
+	for i := range paths {
+		paths[i] = filepath.Join(base, strconv.Itoa(i))
+		fb.push(t, Create, paths[i], false)
+	}
+	var got []string
+	if err := w.Flush(func(ev Event) { got = append(got, ev.Path) }); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, paths) {
+		t.Fatalf("flushed %v, want %v", got, paths)
+	}
+	select {
+	case ev := <-w.Events():
+		t.Fatalf("event %+v left behind after a flush", ev)
+	default:
+	}
+}
+
+func TestFlushEmitsDebouncedEventsWithoutWaiting(t *testing.T) {
+	base := t.TempDir()
+	fb := newFakeBackend()
+	w := newFakeWatcher(t, base, fb, WithPaths("**"), WithDebounce(time.Hour))
+	path := filepath.Join(base, "a")
+	fb.push(t, Create, path, false)
+	fb.push(t, Modify, path, false)
+	var got []Event
+	if err := w.Flush(func(ev Event) { got = append(got, ev) }); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) == 0 || got[len(got)-1].Path != path {
+		t.Fatalf("flushed %+v, want the debounced change to %s", got, path)
+	}
+}
+
+func TestFlushReportsAnOverflowItCaused(t *testing.T) {
+	base := t.TempDir()
+	fb := newFakeBackend()
+	const buffer = 2
+	w := newFakeWatcher(t, base, fb, WithPaths("**"), WithBuffer(buffer))
+	for i := range 4 * buffer {
+		fb.push(t, Create, filepath.Join(base, strconv.Itoa(i)), false)
+	}
+	count := 0
+	if err := w.Flush(func(Event) { count++ }); err != nil {
+		t.Fatal(err)
+	}
+	if count != buffer {
+		t.Fatalf("flushed %d events, want the %d that fit", count, buffer)
+	}
+	select {
+	case err := <-w.Errors():
+		if !errors.Is(err, ErrOverflow) {
+			t.Fatalf("error = %v, want ErrOverflow", err)
+		}
+	default:
+		t.Fatal("the overflow was not reported by the time flush returned")
 	}
 }

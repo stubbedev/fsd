@@ -18,6 +18,7 @@ type kernelHints interface {
 	eachLiteralFile(dir string, fn func(name string))
 	watchesFile(path string) bool
 	reportsModify() bool
+	flushOnly() bool
 }
 
 type regionKind uint8
@@ -37,6 +38,7 @@ type backend interface {
 	watch(root watchRoot, prune pruneFunc) error
 	extend(root watchRoot, prune pruneFunc, regions []watchRegion) error
 	unwatch(root string)
+	flush() error
 	events() <-chan rawEvent
 	errors() <-chan error
 	close() error

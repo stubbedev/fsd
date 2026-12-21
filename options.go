@@ -19,6 +19,7 @@ type config struct {
 	debounce time.Duration
 	initial  bool
 	buffer   int
+	onFlush  bool
 }
 
 func WithBaseDir(dir string) Option {
@@ -105,6 +106,13 @@ func WithDebounce(d time.Duration) Option {
 func WithInitialEvents() Option {
 	return func(c *config) error {
 		c.initial = true
+		return nil
+	}
+}
+
+func WithFlushOnly() Option {
+	return func(c *config) error {
+		c.onFlush = true
 		return nil
 	}
 }

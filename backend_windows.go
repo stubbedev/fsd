@@ -4,6 +4,7 @@ package fsd
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"sync"
 	"syscall"
@@ -22,7 +23,8 @@ const (
 	winReadBufSize       = 64 * 1024
 	winPathScratchSize   = 512
 	winQuitKey           = 0
-	winFirstRootKey      = 1
+	winFlushKey          = 1
+	winFirstRootKey      = 2
 	winWatchSubtree      = 1
 	winWatchShallow      = 0
 	winNotifyExtended    = 2
@@ -43,6 +45,8 @@ const (
 	errWinRead           = "read directory changes for %q: %w"
 	errWinWait           = "wait for directory changes: %w"
 )
+
+const exactFlush = true
 
 const nestRoots = false
 
@@ -73,6 +77,8 @@ type windowsBackend struct {
 	byPath  map[string]*winRoot
 	nextKey uintptr
 	closed  bool
+	pulled  bool
+	flushes []chan struct{}
 
 	scratch   []byte
 	dirStack  []string
@@ -99,8 +105,11 @@ func newBackend(hints kernelHints) (backend, error) {
 		byPath:  make(map[string]*winRoot),
 		nextKey: winFirstRootKey,
 		scratch: make([]byte, 0, winPathScratchSize),
+		pulled:  hints.flushOnly(),
 	}
-	b.wg.Go(b.loop)
+	if !b.pulled {
+		b.wg.Go(b.loop)
+	}
 	return b, nil
 }
 
@@ -114,6 +123,9 @@ func (b *windowsBackend) close() error {
 		}
 		b.mu.Unlock()
 		_ = windows.PostQueuedCompletionStatus(b.port, 0, winQuitKey, nil)
+		if b.pulled {
+			b.releaseCancelled()
+		}
 		b.wg.Wait()
 		_ = windows.CloseHandle(b.port)
 	})
@@ -221,23 +233,101 @@ func (b *windowsBackend) loop() {
 	defer close(b.out)
 	defer close(b.errs)
 	quitting := false
+	timeout := uint32(windows.INFINITE)
+	var flushes []chan struct{}
 	for {
 		var n uint32
 		var key uintptr
 		var ov *windows.Overlapped
-		err := windows.GetQueuedCompletionStatus(b.port, &n, &key, &ov, windows.INFINITE)
+		err := windows.GetQueuedCompletionStatus(b.port, &n, &key, &ov, timeout)
 		switch {
 		case ov != nil:
 			b.complete(key, n, err)
+		case errors.Is(err, windows.WAIT_TIMEOUT):
+			for _, flushed := range flushes {
+				close(flushed)
+			}
+			flushes, timeout = nil, windows.INFINITE
 		case err != nil:
 			b.reportError(fmt.Errorf(errWinWait, err))
 			return
 		case key == winQuitKey:
 			quitting = true
+		case key == winFlushKey:
+			flushes = append(flushes, b.takeFlushes()...)
+			timeout = 0
 		}
 		if quitting && b.rootCount() == 0 {
 			return
 		}
+	}
+}
+
+func (b *windowsBackend) releaseCancelled() {
+	for b.rootCount() > 0 {
+		var n uint32
+		var key uintptr
+		var ov *windows.Overlapped
+		err := windows.GetQueuedCompletionStatus(b.port, &n, &key, &ov, windows.INFINITE)
+		if ov == nil && err != nil {
+			return
+		}
+		if ov != nil {
+			b.complete(key, n, err)
+		}
+	}
+}
+
+func (b *windowsBackend) drain() error {
+	for {
+		var n uint32
+		var key uintptr
+		var ov *windows.Overlapped
+		err := windows.GetQueuedCompletionStatus(b.port, &n, &key, &ov, 0)
+		switch {
+		case ov != nil:
+			b.complete(key, n, err)
+		case errors.Is(err, windows.WAIT_TIMEOUT):
+			return nil
+		case err != nil:
+			return fmt.Errorf(errWinWait, err)
+		}
+	}
+}
+
+func (b *windowsBackend) takeFlushes() []chan struct{} {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	flushes := b.flushes
+	b.flushes = nil
+	return flushes
+}
+
+func (b *windowsBackend) flush() error {
+	if b.pulled {
+		select {
+		case <-b.done:
+			return ErrClosed
+		default:
+		}
+		return b.drain()
+	}
+	flushed := make(chan struct{})
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return ErrClosed
+	}
+	b.flushes = append(b.flushes, flushed)
+	b.mu.Unlock()
+	if err := windows.PostQueuedCompletionStatus(b.port, 0, winFlushKey, nil); err != nil {
+		return fmt.Errorf(errWinWait, err)
+	}
+	select {
+	case <-flushed:
+		return nil
+	case <-b.done:
+		return ErrClosed
 	}
 }
 

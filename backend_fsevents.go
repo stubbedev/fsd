@@ -18,6 +18,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const exactFlush = false
+
 const nestRoots = false
 
 const (
@@ -104,6 +106,7 @@ type fseventsLib struct {
 	streamInvalidate uintptr
 	streamRelease    uintptr
 	streamLatestID   uintptr
+	streamFlushSync  uintptr
 	currentEventID   uintptr
 	queueCreate      uintptr
 	objectRelease    uintptr
@@ -140,6 +143,7 @@ var loadFSEvents = sync.OnceValues(func() (*fseventsLib, error) {
 		{coreServices, "FSEventStreamInvalidate", &lib.streamInvalidate},
 		{coreServices, "FSEventStreamRelease", &lib.streamRelease},
 		{coreServices, "FSEventStreamGetLatestEventId", &lib.streamLatestID},
+		{coreServices, "FSEventStreamFlushSync", &lib.streamFlushSync},
 		{coreServices, "FSEventsGetCurrentEventId", &lib.currentEventID},
 		{rtldDefault, "dispatch_queue_create", &lib.queueCreate},
 		{rtldDefault, "dispatch_release", &lib.objectRelease},
@@ -212,6 +216,8 @@ type fseventsBackend struct {
 	wg        sync.WaitGroup
 	snapshot  atomic.Pointer[[]fseventsRoot]
 
+	procMu sync.Mutex
+
 	mu     sync.Mutex
 	stream fseventsStream
 	lastID uint64
@@ -283,10 +289,27 @@ func (b *fseventsBackend) loop() {
 			}
 			return
 		}
+		b.procMu.Lock()
 		b.copyBatch()
 		_, _, _ = libcCall(b.lib.semSignal, b.shared.sem, 0, 0, 0, 0, 0)
 		b.process()
+		b.procMu.Unlock()
 	}
+}
+
+func (b *fseventsBackend) flush() error {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return ErrClosed
+	}
+	if b.stream.ref != 0 {
+		_, _, _ = libcCall(b.lib.streamFlushSync, b.stream.ref, 0, 0, 0, 0, 0)
+	}
+	b.mu.Unlock()
+	b.procMu.Lock()
+	defer b.procMu.Unlock()
+	return nil
 }
 
 func (b *fseventsBackend) copyBatch() {

@@ -106,3 +106,25 @@ func BenchmarkAddAmongManyPatterns(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkFlushIdle(b *testing.B) {
+	w, err := New(WithPaths(Literal(b.TempDir()) + "/*"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	ignore := func(Event) {}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := w.Flush(ignore); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkLiteralPlainPath(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = Literal("/home/user/project/src/main.go")
+	}
+}
