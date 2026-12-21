@@ -69,22 +69,40 @@ func BenchmarkPumpEvent(b *testing.B) {
 
 func BenchmarkMatchAmongManyPatterns(b *testing.B) {
 	base := b.TempDir()
-	groups := make([]*specGroup, 0, benchManyPatterns)
+	idx := newSpecIndex()
 	for i := range benchManyPatterns {
-		raw := Literal(filepath.Join(base, "d"+strconv.Itoa(i))) + "/*"
-		specs, err := compileWatchPattern(raw, filepath.ToSlash(base))
+		specs, err := compileWatchPattern(Literal(filepath.Join(base, "d"+strconv.Itoa(i)))+"/*", filepath.ToSlash(base))
 		if err != nil {
 			b.Fatal(err)
 		}
-		groups = append(groups, &specGroup{raw: raw, specs: specs})
+		idx.add(specs)
 	}
-	idx := newSpecIndex(groups)
 	path := filepath.ToSlash(filepath.Join(base, "d"+strconv.Itoa(benchManyPatterns-1), "file.go"))
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
 		if !idx.match(path) {
 			b.Fatal("no match")
+		}
+	}
+}
+
+func BenchmarkAddAmongManyPatterns(b *testing.B) {
+	base := b.TempDir()
+	fb := newFakeBackend()
+	w := newFakeWatcher(b, base, fb, WithPaths(Literal(base)))
+	for i := range benchManyPatterns {
+		if err := w.Add(Literal(filepath.Join(base, "d"+strconv.Itoa(i))) + "/*"); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	i := 0
+	for b.Loop() {
+		i++
+		if err := w.Add(Literal(filepath.Join(base, "e"+strconv.Itoa(i))) + "/*"); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

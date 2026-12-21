@@ -3,17 +3,17 @@ package fsd
 import (
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
 const foldKeyStackSize = 256
 
 type specIndex struct {
-	groups []*specGroup
+	mu     sync.RWMutex
 	byRoot map[string][]*watchSpec
-	toward map[string]struct{}
+	toward map[string]int
 }
 
 type watchRoot struct {
@@ -21,26 +21,51 @@ type watchRoot struct {
 	subtree bool
 }
 
-func newSpecIndex(groups []*specGroup) *specIndex {
-	idx := &specIndex{
-		groups: groups,
+func newSpecIndex() *specIndex {
+	return &specIndex{
 		byRoot: make(map[string][]*watchSpec),
-		toward: make(map[string]struct{}),
+		toward: make(map[string]int),
 	}
-	for _, g := range groups {
-		for _, spec := range g.specs {
-			key := string(appendFold(nil, spec.rootSlash))
-			idx.byRoot[key] = append(idx.byRoot[key], spec)
-			for dir, ok := parentSlash(spec.rootSlash); ok; dir, ok = parentSlash(dir) {
-				key := string(appendFold(nil, dir))
-				if _, seen := idx.toward[key]; seen {
-					break
-				}
-				idx.toward[key] = struct{}{}
+}
+
+func (idx *specIndex) add(specs []*watchSpec) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	for _, spec := range specs {
+		key := string(appendFold(nil, spec.rootSlash))
+		idx.byRoot[key] = append(idx.byRoot[key], spec)
+		for dir, ok := parentSlash(spec.rootSlash); ok; dir, ok = parentSlash(dir) {
+			idx.toward[string(appendFold(nil, dir))]++
+		}
+	}
+}
+
+func (idx *specIndex) remove(specs []*watchSpec) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	for _, spec := range specs {
+		key := string(appendFold(nil, spec.rootSlash))
+		kept := idx.byRoot[key]
+		for i, s := range kept {
+			if s == spec {
+				kept = append(kept[:i], kept[i+1:]...)
+				break
+			}
+		}
+		if len(kept) == 0 {
+			delete(idx.byRoot, key)
+		} else {
+			idx.byRoot[key] = kept
+		}
+		for dir, ok := parentSlash(spec.rootSlash); ok; dir, ok = parentSlash(dir) {
+			key := string(appendFold(nil, dir))
+			if idx.toward[key] <= 1 {
+				delete(idx.toward, key)
+			} else {
+				idx.toward[key]--
 			}
 		}
 	}
-	return idx
 }
 
 func (idx *specIndex) specsAt(dirSlash string) []*watchSpec {
@@ -53,15 +78,15 @@ func (idx *specIndex) specsAt(dirSlash string) []*watchSpec {
 
 func (idx *specIndex) leadsToSpec(dirSlash string) bool {
 	if !isWindows {
-		_, ok := idx.toward[dirSlash]
-		return ok
+		return idx.toward[dirSlash] > 0
 	}
 	var buf [foldKeyStackSize]byte
-	_, ok := idx.toward[string(appendFold(buf[:0], dirSlash))]
-	return ok
+	return idx.toward[string(appendFold(buf[:0], dirSlash))] > 0
 }
 
 func (idx *specIndex) match(pathSlash string) bool {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
 	for dir, ok := parentSlash(pathSlash); ok; dir, ok = parentSlash(dir) {
 		specs := idx.specsAt(dir)
 		if len(specs) == 0 {
@@ -78,6 +103,8 @@ func (idx *specIndex) match(pathSlash string) bool {
 }
 
 func (idx *specIndex) needsDir(dirSlash string) bool {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
 	if idx.leadsToSpec(dirSlash) {
 		return true
 	}
@@ -96,50 +123,107 @@ func (idx *specIndex) needsDir(dirSlash string) bool {
 	return false
 }
 
-func (idx *specIndex) plan(nest bool) []watchRoot {
-	byPath := make(map[string]*watchRoot)
-	var order []*watchRoot
-	for _, g := range idx.groups {
-		for _, spec := range g.specs {
-			existing := existingDirRoot(spec.root)
-			subtree := spec.deep || !samePath(existing, filepath.Clean(spec.root))
-			key := string(appendFold(nil, existing))
-			if r, ok := byPath[key]; ok {
-				r.subtree = r.subtree || subtree
-				continue
-			}
-			r := &watchRoot{path: existing, subtree: subtree}
-			byPath[key] = r
-			order = append(order, r)
-		}
-	}
-	slices.SortFunc(order, func(a, b *watchRoot) int { return len(a.path) - len(b.path) })
-	kept := make(map[string]*watchRoot, len(order))
-	roots := make([]watchRoot, 0, len(order))
-	for _, r := range order {
-		if ancestor := keptAncestor(kept, r.path, nest); ancestor != nil {
-			ancestor.subtree = true
-			continue
-		}
-		kept[string(appendFold(nil, r.path))] = r
-	}
-	for _, r := range order {
-		if kept[string(appendFold(nil, r.path))] == r {
-			roots = append(roots, *r)
-		}
-	}
-	slices.SortFunc(roots, func(a, b watchRoot) int { return strings.Compare(a.path, b.path) })
-	return roots
+type rootPlan struct {
+	nest  bool
+	roots map[string]*watchRoot
 }
 
-func keptAncestor(kept map[string]*watchRoot, path string, nest bool) *watchRoot {
-	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
-		if r, ok := kept[string(appendFold(nil, dir))]; ok && (!nest || r.subtree) {
-			return r
+type planChange struct {
+	watch   map[string]*watchRoot
+	extend  map[string][]string
+	dropped map[string]watchRoot
+	before  map[string]watchRoot
+}
+
+func newRootPlan(nest bool) *rootPlan {
+	return &rootPlan{nest: nest, roots: make(map[string]*watchRoot)}
+}
+
+func (p *rootPlan) add(specs []*watchSpec) *planChange {
+	change := &planChange{
+		watch:   make(map[string]*watchRoot),
+		extend:  make(map[string][]string),
+		dropped: make(map[string]watchRoot),
+		before:  make(map[string]watchRoot),
+	}
+	for _, spec := range specs {
+		region := spec.existing
+		subtree := spec.needsSubtree()
+		owner, ownerKey := p.owner(region)
+		if owner == nil {
+			key := string(appendFold(nil, region))
+			r := &watchRoot{path: region, subtree: subtree}
+			p.roots[key] = r
+			change.watch[key] = r
+			if subtree || !p.nest {
+				p.absorb(r, key, change)
+			}
+			continue
 		}
-		if filepath.Dir(dir) == dir {
-			return nil
+		atRoot := samePath(owner.path, region)
+		if owner.subtree || (atRoot && !subtree) {
+			if _, rewatched := change.watch[ownerKey]; !rewatched {
+				change.extend[ownerKey] = append(change.extend[ownerKey], region)
+			}
+			continue
 		}
+		change.remember(ownerKey, owner)
+		owner.subtree = true
+		change.watch[ownerKey] = owner
+		delete(change.extend, ownerKey)
+		p.absorb(owner, ownerKey, change)
+	}
+	return change
+}
+
+func (p *rootPlan) owner(region string) (*watchRoot, string) {
+	for dir := region; ; {
+		key := string(appendFold(nil, dir))
+		if r, ok := p.roots[key]; ok && (!p.nest || r.subtree || samePath(r.path, region)) {
+			return r, key
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return nil, ""
+		}
+		dir = parent
+	}
+}
+
+func (p *rootPlan) absorb(r *watchRoot, key string, change *planChange) {
+	for other, nested := range p.roots {
+		if other == key || !isPathUnder(r.path, nested.path) {
+			continue
+		}
+		r.subtree = true
+		delete(p.roots, other)
+		delete(change.extend, other)
+		_, existed := change.before[other]
+		if _, created := change.watch[other]; created && !existed {
+			delete(change.watch, other)
+			continue
+		}
+		delete(change.watch, other)
+		change.remember(other, nested)
+		change.dropped[other] = change.before[other]
+	}
+}
+
+func (c *planChange) remember(key string, r *watchRoot) {
+	if _, ok := c.before[key]; !ok {
+		c.before[key] = *r
+	}
+}
+
+func (p *rootPlan) revert(change *planChange) {
+	for key := range change.watch {
+		if _, existed := change.before[key]; !existed {
+			delete(p.roots, key)
+		}
+	}
+	for key, before := range change.before {
+		r := before
+		p.roots[key] = &r
 	}
 }
 

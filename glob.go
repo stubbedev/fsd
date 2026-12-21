@@ -694,6 +694,11 @@ type watchSpec struct {
 	root      string
 	matcher   *pathMatcher
 	deep      bool
+	existing  string
+}
+
+func (s *watchSpec) needsSubtree() bool {
+	return s.deep || !samePath(s.existing, filepath.Clean(s.root))
 }
 
 func (s *watchSpec) match(pathSlash string) bool {

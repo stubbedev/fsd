@@ -40,16 +40,19 @@ type Watcher struct {
 	initial   bool
 	limit     int
 
-	be     backend
-	out    chan Event
-	errs   chan error
-	inject chan rawEvent
-	done   chan struct{}
+	be      backend
+	out     chan Event
+	errs    chan error
+	inject  chan rawEvent
+	done    chan struct{}
+	index   *specIndex
+	pruneFn pruneFunc
 
 	opMu        sync.Mutex
 	closed      bool
-	roots       []watchRoot
-	specs       atomic.Pointer[specIndex]
+	groups      []*specGroup
+	registered  map[string]struct{}
+	plan        *rootPlan
 	droppedErrs atomic.Uint64
 	wg          sync.WaitGroup
 }
@@ -97,21 +100,24 @@ func newWatcher(openBackend func() (backend, error), opts ...Option) (*Watcher, 
 		kinds = allKinds
 	}
 	w := &Watcher{
-		baseSlash: baseSlash,
-		include:   include,
-		exclude:   exclude,
-		kinds:     kinds,
-		filter:    cfg.filter,
-		debounce:  cfg.debounce,
-		initial:   cfg.initial,
-		limit:     cfg.buffer,
-		be:        be,
-		out:       make(chan Event, min(cfg.buffer, eventChanSize)),
-		errs:      make(chan error, defaultErrorBuffer),
-		inject:    make(chan rawEvent, eventChanSize),
-		done:      make(chan struct{}),
+		baseSlash:  baseSlash,
+		include:    include,
+		exclude:    exclude,
+		kinds:      kinds,
+		filter:     cfg.filter,
+		debounce:   cfg.debounce,
+		initial:    cfg.initial,
+		limit:      cfg.buffer,
+		be:         be,
+		out:        make(chan Event, min(cfg.buffer, eventChanSize)),
+		errs:       make(chan error, defaultErrorBuffer),
+		inject:     make(chan rawEvent, eventChanSize),
+		done:       make(chan struct{}),
+		index:      newSpecIndex(),
+		registered: make(map[string]struct{}),
+		plan:       newRootPlan(nestRoots),
 	}
-	w.specs.Store(newSpecIndex(nil))
+	w.pruneFn = w.prune
 	w.wg.Go(w.pump)
 	if err := w.Add(cfg.paths...); err != nil {
 		_ = w.Close()
@@ -133,28 +139,32 @@ func (w *Watcher) Add(patterns ...string) error {
 	if w.closed {
 		return fmt.Errorf(errClosedAddMsg, len(patterns), ErrClosed)
 	}
-	old := w.specs.Load()
-	seen := make(map[string]bool, len(old.groups)+len(patterns))
-	for _, g := range old.groups {
-		seen[g.raw] = true
-	}
 	var added []*specGroup
 	for _, raw := range patterns {
-		if seen[raw] {
+		if _, ok := w.registered[raw]; ok || slices.ContainsFunc(added, func(g *specGroup) bool { return g.raw == raw }) {
 			continue
 		}
 		specs, err := compileWatchPattern(raw, w.baseSlash)
 		if err != nil {
 			return fmt.Errorf(errAddPatternMsg, raw, err)
 		}
-		seen[raw] = true
 		added = append(added, &specGroup{raw: raw, specs: specs})
 	}
 	if len(added) == 0 {
 		return nil
 	}
-	if err := w.apply(old, newSpecIndex(slices.Concat(old.groups, added)), added); err != nil {
+	specs := locateSpecs(added)
+	w.index.add(specs)
+	change := w.plan.add(specs)
+	if err := w.applyChange(change); err != nil {
+		w.index.remove(specs)
+		w.plan.revert(change)
+		w.restoreChange(change)
 		return err
+	}
+	w.groups = append(w.groups, added...)
+	for _, g := range added {
+		w.registered[g.raw] = struct{}{}
 	}
 	if w.initial {
 		w.wg.Go(func() {
@@ -173,14 +183,37 @@ func (w *Watcher) Remove(patterns ...string) error {
 	if w.closed {
 		return fmt.Errorf(errClosedDelMsg, len(patterns), ErrClosed)
 	}
-	old := w.specs.Load()
-	kept := slices.DeleteFunc(slices.Clone(old.groups), func(g *specGroup) bool {
-		return slices.Contains(patterns, g.raw)
-	})
-	if len(kept) == len(old.groups) {
+	var kept, removed []*specGroup
+	for _, g := range w.groups {
+		if slices.Contains(patterns, g.raw) {
+			removed = append(removed, g)
+		} else {
+			kept = append(kept, g)
+		}
+	}
+	if len(removed) == 0 {
 		return nil
 	}
-	return w.apply(old, newSpecIndex(kept), nil)
+	removedSpecs := flattenSpecs(removed)
+	w.index.remove(removedSpecs)
+	next := newRootPlan(nestRoots)
+	next.add(locateSpecs(kept))
+	if touched, err := w.switchPlan(next, removedSpecs); err != nil {
+		w.index.add(removedSpecs)
+		for _, key := range touched {
+			if prev, ok := w.plan.roots[key]; ok {
+				w.rewatch(*prev)
+			} else {
+				w.be.unwatch(next.roots[key].path)
+			}
+		}
+		return err
+	}
+	w.groups = kept
+	for _, g := range removed {
+		delete(w.registered, g.raw)
+	}
+	return nil
 }
 
 func (w *Watcher) Close() error {
@@ -199,84 +232,110 @@ func (w *Watcher) Close() error {
 	return err
 }
 
-func (w *Watcher) buildPrune(idx *specIndex) pruneFunc {
-	include := w.include
-	exclude := w.exclude
-	return func(dir string) bool {
-		dirSlash := filepath.ToSlash(dir)
-		for _, m := range exclude {
-			if m.allDescendantsMatched(dirSlash) {
-				return true
-			}
-		}
-		if len(include) > 0 && !slices.ContainsFunc(include, func(m *pathMatcher) bool {
-			return m.canMatchDescendant(dirSlash)
-		}) {
-			return true
-		}
-		return !idx.needsDir(dirSlash)
+func flattenSpecs(groups []*specGroup) []*watchSpec {
+	var specs []*watchSpec
+	for _, g := range groups {
+		specs = append(specs, g.specs...)
 	}
+	return specs
 }
 
-func (w *Watcher) apply(old, next *specIndex, added []*specGroup) error {
-	roots := next.plan(nestRoots)
-	prune := w.buildPrune(next)
-	previous := make(map[string]watchRoot, len(w.roots))
-	for _, r := range w.roots {
-		previous[string(appendFold(nil, r.path))] = r
+func locateSpecs(groups []*specGroup) []*watchSpec {
+	specs := flattenSpecs(groups)
+	for _, spec := range specs {
+		spec.existing = existingDirRoot(spec.root)
 	}
-	w.specs.Store(next)
-	for i, root := range roots {
-		prev, existed := previous[string(appendFold(nil, root.path))]
-		var err error
-		if existed && added != nil && prev.subtree == root.subtree {
-			err = w.be.extend(root, prune, addedRegions(root.path, added))
-		} else {
-			err = w.be.watch(root, prune)
+	return specs
+}
+
+func (w *Watcher) prune(dir string) bool {
+	dirSlash := filepath.ToSlash(dir)
+	for _, m := range w.exclude {
+		if m.allDescendantsMatched(dirSlash) {
+			return true
 		}
-		if err != nil {
-			w.specs.Store(old)
-			w.restore(previous, roots[:i+1], w.buildPrune(old))
+	}
+	if len(w.include) > 0 && !slices.ContainsFunc(w.include, func(m *pathMatcher) bool {
+		return m.canMatchDescendant(dirSlash)
+	}) {
+		return true
+	}
+	return !w.index.needsDir(dirSlash)
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+func (w *Watcher) applyChange(change *planChange) error {
+	for _, key := range sortedKeys(change.watch) {
+		root := *change.watch[key]
+		if err := w.be.watch(root, w.pruneFn); err != nil {
 			return fmt.Errorf(errWatchRootMsg, root.path, err)
 		}
 	}
-	current := make(map[string]struct{}, len(roots))
-	for _, r := range roots {
-		current[string(appendFold(nil, r.path))] = struct{}{}
-	}
-	for key, r := range previous {
-		if _, ok := current[key]; !ok {
-			w.be.unwatch(r.path)
+	for _, key := range sortedKeys(change.extend) {
+		root := *w.plan.roots[key]
+		if err := w.be.extend(root, w.pruneFn, change.extend[key]); err != nil {
+			return fmt.Errorf(errWatchRootMsg, root.path, err)
 		}
 	}
-	w.roots = roots
+	for _, key := range sortedKeys(change.dropped) {
+		w.be.unwatch(change.dropped[key].path)
+	}
 	return nil
 }
 
-func addedRegions(root string, added []*specGroup) []string {
-	var regions []string
-	for _, g := range added {
-		for _, spec := range g.specs {
-			region := existingDirRoot(spec.root)
-			if samePath(region, root) || isPathUnder(root, region) {
-				regions = append(regions, region)
-			}
+func (w *Watcher) restoreChange(change *planChange) {
+	for _, key := range sortedKeys(change.watch) {
+		if _, existed := change.before[key]; !existed {
+			w.be.unwatch(change.watch[key].path)
 		}
 	}
-	return regions
+	for _, key := range sortedKeys(change.before) {
+		w.rewatch(change.before[key])
+	}
+	for _, key := range sortedKeys(change.extend) {
+		if r, ok := w.plan.roots[key]; ok {
+			w.rewatch(*r)
+		}
+	}
 }
 
-func (w *Watcher) restore(previous map[string]watchRoot, touched []watchRoot, prune pruneFunc) {
-	for _, root := range touched {
-		prev, existed := previous[string(appendFold(nil, root.path))]
-		if !existed {
-			w.be.unwatch(root.path)
+func (w *Watcher) rewatch(root watchRoot) {
+	if err := w.be.watch(root, w.pruneFn); err != nil {
+		w.reportError(fmt.Errorf(errRestoreRootMsg, root.path, err))
+	}
+}
+
+func (w *Watcher) switchPlan(next *rootPlan, removed []*watchSpec) ([]string, error) {
+	current := w.plan.roots
+	var touched []string
+	for _, key := range sortedKeys(next.roots) {
+		root := *next.roots[key]
+		prev, existed := current[key]
+		if existed && prev.subtree == root.subtree && !slices.ContainsFunc(removed, func(s *watchSpec) bool {
+			return isPathUnder(root.path, s.existing)
+		}) {
 			continue
 		}
-		if err := w.be.watch(prev, prune); err != nil {
-			w.reportError(fmt.Errorf(errRestoreRootMsg, prev.path, err))
+		touched = append(touched, key)
+		if err := w.be.watch(root, w.pruneFn); err != nil {
+			return touched, fmt.Errorf(errWatchRootMsg, root.path, err)
 		}
 	}
+	for _, key := range sortedKeys(current) {
+		if _, ok := next.roots[key]; !ok {
+			w.be.unwatch(current[key].path)
+		}
+	}
+	w.plan = next
+	return nil, nil
 }
 
 func (w *Watcher) translate(raw rawEvent) (Event, bool) {
@@ -300,7 +359,7 @@ func (w *Watcher) accept(raw rawEvent) bool {
 		return false
 	}
 	slash := filepath.ToSlash(raw.path)
-	if !w.specs.Load().match(slash) {
+	if !w.index.match(slash) {
 		return false
 	}
 	if len(w.include) > 0 && !slices.ContainsFunc(w.include, func(m *pathMatcher) bool { return m.match(slash) }) {
@@ -469,7 +528,7 @@ func (w *Watcher) pump() {
 }
 
 func (w *Watcher) emitInitial(groups []*specGroup) {
-	prune := w.buildPrune(w.specs.Load())
+	prune := w.pruneFn
 	found := make(map[string]bool)
 	for _, group := range groups {
 		for _, spec := range group.specs {

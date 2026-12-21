@@ -4,16 +4,17 @@ package fsd
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
-	"path/filepath"
+	"os"
 	"slices"
 	"sync"
 	"time"
 )
 
-const nestRoots = false
+const nestRoots = true
 
 const (
 	pollInterval   = time.Second
@@ -29,8 +30,9 @@ type pollEntry struct {
 type pollSnapshot map[string]pollEntry
 
 type pollRoot struct {
-	path  string
-	prune pruneFunc
+	path    string
+	prune   pruneFunc
+	subtree bool
 }
 
 type pollBackend struct {
@@ -40,22 +42,24 @@ type pollBackend struct {
 
 	mu     sync.Mutex
 	roots  rootSet
-	seeds  map[string]pollSnapshot
+	known  pollSnapshot
 	closed bool
 
-	snap    pollSnapshot
-	next    pollSnapshot
-	rootBuf []pollRoot
-	loopBuf batch
+	snap     pollSnapshot
+	next     pollSnapshot
+	knownBuf pollSnapshot
+	rootBuf  []pollRoot
+	loopBuf  batch
 }
 
 func newBackend() (backend, error) {
 	b := &pollBackend{
-		sink:  newSink(),
-		roots: make(rootSet),
-		seeds: make(map[string]pollSnapshot),
-		snap:  make(pollSnapshot),
-		next:  make(pollSnapshot),
+		sink:     newSink(),
+		roots:    make(rootSet),
+		known:    make(pollSnapshot),
+		snap:     make(pollSnapshot),
+		next:     make(pollSnapshot),
+		knownBuf: make(pollSnapshot),
 	}
 	b.wg.Go(b.loop)
 	return b, nil
@@ -75,28 +79,19 @@ func (b *pollBackend) close() error {
 }
 
 func (b *pollBackend) watch(root watchRoot, prune pruneFunc) error {
-	seed := make(pollSnapshot)
-	if err := scanInto(seed, pollRoot{path: root.path, prune: prune}); err != nil {
-		return err
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.closed {
-		return ErrClosed
-	}
-	b.roots[root.path] = rootEntry{prune: prune, subtree: root.subtree}
-	b.seeds[root.path] = seed
-	return nil
+	return b.seed(root, prune, []string{root.path})
 }
 
 func (b *pollBackend) extend(root watchRoot, prune pruneFunc, regions []string) error {
-	seeds := make(map[string]pollSnapshot, len(regions))
+	return b.seed(root, prune, regions)
+}
+
+func (b *pollBackend) seed(root watchRoot, prune pruneFunc, regions []string) error {
+	seen := make(pollSnapshot)
 	for _, region := range regions {
-		seed := make(pollSnapshot)
-		if err := scanInto(seed, pollRoot{path: region, prune: prune}); err != nil {
+		if err := scanInto(seen, pollRoot{path: region, prune: prune, subtree: root.subtree}); err != nil {
 			return err
 		}
-		seeds[region] = seed
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -104,7 +99,7 @@ func (b *pollBackend) extend(root watchRoot, prune pruneFunc, regions []string) 
 		return ErrClosed
 	}
 	b.roots[root.path] = rootEntry{prune: prune, subtree: root.subtree}
-	maps.Copy(b.seeds, seeds)
+	maps.Copy(b.known, seen)
 	return nil
 }
 
@@ -112,35 +107,25 @@ func (b *pollBackend) unwatch(root string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(b.roots, root)
-	delete(b.seeds, root)
 }
 
 func scanInto(snap pollSnapshot, root pollRoot) error {
-	err := filepath.WalkDir(root.path, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			if path == root.path {
-				return err
-			}
-			if d != nil && d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if path == root.path {
-			return nil
-		}
-		if d.IsDir() && root.prune(path) {
-			return filepath.SkipDir
-		}
-		info, err := d.Info()
-		if err != nil {
-			return nil
-		}
-		snap[path] = pollEntry{isDir: d.IsDir(), size: info.Size(), mod: info.ModTime()}
-		return nil
-	})
+	entries, err := os.ReadDir(root.path)
 	if err != nil {
 		return fmt.Errorf(errPollScanMsg, root.path, err)
+	}
+	for _, entry := range entries {
+		path := root.path + string(pathSep) + entry.Name()
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		snap[path] = pollEntry{isDir: entry.IsDir(), size: info.Size(), mod: info.ModTime()}
+		if entry.IsDir() && root.subtree && !root.prune(path) {
+			if err := scanInto(snap, pollRoot{path: path, prune: root.prune, subtree: true}); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -165,17 +150,9 @@ func (b *pollBackend) takeRoots() []pollRoot {
 	defer b.mu.Unlock()
 	roots := b.rootBuf[:0]
 	for path, entry := range b.roots {
-		roots = append(roots, pollRoot{path: path, prune: entry.prune})
+		roots = append(roots, pollRoot{path: path, prune: entry.prune, subtree: entry.subtree})
 	}
-	for root, seed := range b.seeds {
-		for path := range b.snap {
-			if isPathUnder(root, path) {
-				delete(b.snap, path)
-			}
-		}
-		maps.Copy(b.snap, seed)
-	}
-	clear(b.seeds)
+	b.known, b.knownBuf = b.knownBuf, b.known
 	return roots
 }
 
@@ -189,8 +166,15 @@ func (b *pollBackend) pollOnce() bool {
 			bt.fail(err)
 		}
 	}
+	known := b.knownBuf
+	under := func(path string) bool {
+		return slices.ContainsFunc(roots, func(r pollRoot) bool { return isPathUnder(r.path, path) })
+	}
 	for path, entry := range next {
 		prev, existed := b.snap[path]
+		if !existed {
+			prev, existed = known[path]
+		}
 		switch {
 		case !existed:
 			bt.add(path, Create, entry.isDir)
@@ -202,13 +186,18 @@ func (b *pollBackend) pollOnce() bool {
 		}
 	}
 	for path, prev := range b.snap {
-		if _, exists := next[path]; exists {
-			continue
-		}
-		if slices.ContainsFunc(roots, func(r pollRoot) bool { return isPathUnder(r.path, path) }) {
+		if _, exists := next[path]; !exists && under(path) {
 			bt.add(path, Delete, prev.isDir)
 		}
 	}
+	for path, prev := range known {
+		_, exists := next[path]
+		_, tracked := b.snap[path]
+		if !exists && !tracked && under(path) {
+			bt.add(path, Delete, prev.isDir)
+		}
+	}
+	clear(known)
 	slices.SortStableFunc(bt.events, func(x, y rawEvent) int { return cmp.Compare(x.path, y.path) })
 	clear(b.snap)
 	b.snap, b.next = next, b.snap
