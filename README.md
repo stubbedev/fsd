@@ -13,7 +13,7 @@ and has no dependencies beyond `golang.org/x/sys`. It never needs cgo.
 | Linux | inotify, one non-recursive watch per directory |
 | macOS | FSEvents |
 | FreeBSD, OpenBSD, NetBSD, DragonFly BSD | kqueue `EVFILT_VNODE` watches |
-| Windows | `ReadDirectoryChangesW` with one recursive handle per root |
+| Windows | `ReadDirectoryChangesW`, one handle per root, recursive only where a pattern needs it |
 | Everything else | polling fallback |
 
 The kernel notification backends use no polling, no per-event goroutines and no
@@ -81,6 +81,13 @@ Draining `Errors()` is optional. Errors never hold up event delivery: when the
 error channel is full, further errors are counted instead of queued, and once
 there is room again a `*fsd.DroppedErrorsError` reports how many were lost.
 
+The watcher never waits for its consumer. Up to `WithBuffer(n)` events are
+queued for a consumer that is busy; past that, events are dropped and
+`fsd.ErrOverflow` is reported once, exactly like a kernel queue overflow. A
+consumer that sees it should rescan what it watches. `Add`, `Remove` and
+`Close` never block on undelivered events, so they are safe to call from the
+goroutine that reads `Events()`.
+
 ### Options
 
 | Option | Effect |
@@ -93,7 +100,7 @@ there is room again a `*fsd.DroppedErrorsError` reports how many were lost.
 | `WithFilter(fn)` | Custom predicate applied after pattern and kind filters |
 | `WithDebounce(d)` | Coalesce repeated events of the same kind and path within `d` |
 | `WithInitialEvents()` | Emit `Create` events for paths that already match when registered |
-| `WithBuffer(n)` | Capacity of the `Events` channel (default 1024) |
+| `WithBuffer(n)` | Events queued for a busy consumer before `ErrOverflow` (default 16384) |
 
 ## Patterns
 
@@ -107,12 +114,19 @@ base directory unless absolute, and support:
 - `{a,b}` brace alternatives
 - `\` escapes a metacharacter
 
+`fsd.Literal(path)` turns a path into a pattern that matches it exactly. On
+Windows a `\` is a separator unless it precedes one of `[]{}`, so native paths
+that contain those characters must go through `fsd.Literal`.
+
 A literal directory path is watched recursively. A literal file path is watched
 for changes, deletion and recreation. A literal path that does not exist yet is
 watched for creation and, once it becomes a directory, for changes beneath it.
 
-Patterns are compiled once. Matching uses a small NFA over path segments with
-no per-event allocations. When a pattern has a static prefix such as
+Patterns are compiled once and indexed by their root directory, so matching an
+event costs one map lookup per directory level of its path, however many
+patterns are registered. Matching uses a small NFA over path segments with no
+per-event allocations. Adding a pattern under an already watched root only
+walks the new pattern's directory. When a pattern has a static prefix such as
 `src/**/*.go`, that prefix becomes the watch root, so unrelated directories are
 never watched. Excluded subtrees whose pattern covers all descendants, such as
 `**/node_modules/**`, are skipped during traversal on Linux and BSD/macOS.
@@ -127,12 +141,15 @@ never watched. Excluded subtrees whose pattern covers all descendants, such as
   descriptors. CoreServices is loaded with `dlopen` when the first watcher is
   created, without cgo. FSEvents can merge flags for one path, so an
   ambiguous change is resolved with one `lstat`. Symlinked roots such as
-  `/var` are reported under the path that was watched.
+  `/var` are reported under the path that was watched. FSEvents can deliver
+  changes made just before a root was added; for a few seconds after a root
+  is added, one `lstat` drops events whose path was last changed before it.
 - BSD: kqueue requires an open descriptor per watched directory and regular
   file. Directory changes are detected by comparing directory listings.
   Registrations are batched into one `kevent` call where the OS supports
   `EV_RECEIPT`.
-- Windows: one recursive `ReadDirectoryChangesExW` handle per watch root, all
+- Windows: one `ReadDirectoryChangesExW` handle per watch root, recursive only
+  when a pattern can match below the root's direct children, all
   completed through a single I/O completion port. Each notification carries
   the file attributes, so `IsDir` needs no extra lookups. Requires Windows 10
   1709 or later.

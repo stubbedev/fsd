@@ -15,6 +15,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const nestRoots = false
+
 const (
 	kqueueEventBufSize = 128
 	kqueueMaxPending   = 256
@@ -224,7 +226,7 @@ func (b *kqueueBackend) wakeLoopLocked() {
 	}
 }
 
-func (b *kqueueBackend) watch(root string, prune pruneFunc) error {
+func (b *kqueueBackend) watch(root watchRoot, prune pruneFunc) error {
 	var bt batch
 	b.mu.Lock()
 	if b.closed {
@@ -232,15 +234,15 @@ func (b *kqueueBackend) watch(root string, prune pruneFunc) error {
 		return ErrClosed
 	}
 	b.gen++
-	err := b.walkLocked(root, kqueueWalk{prune: prune, bt: &bt, onFile: b.ignorePath, onDir: b.ignorePath})
+	err := b.walkLocked(root.path, kqueueWalk{prune: prune, bt: &bt, onFile: b.ignorePath, onDir: b.ignorePath})
 	b.flushChangesLocked(&bt)
 	if err != nil {
-		if _, existed := b.roots[root]; !existed {
-			b.removeTreeLocked(root)
+		if _, existed := b.roots[root.path]; !existed {
+			b.releaseRootLocked(root.path)
 		}
 	} else {
-		b.roots[root] = prune
-		b.sweepLocked(root)
+		b.roots[root.path] = rootEntry{prune: prune, subtree: root.subtree}
+		b.sweepLocked(root.path)
 	}
 	b.wakeLoopLocked()
 	b.mu.Unlock()
@@ -248,12 +250,24 @@ func (b *kqueueBackend) watch(root string, prune pruneFunc) error {
 	return err
 }
 
+func (b *kqueueBackend) extend(root watchRoot, prune pruneFunc, _ []string) error {
+	return b.watch(root, prune)
+}
+
 func (b *kqueueBackend) unwatch(root string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.releaseRootLocked(root)
 	delete(b.roots, root)
-	b.removeTreeLocked(root)
 	b.wakeLoopLocked()
+}
+
+func (b *kqueueBackend) releaseRootLocked(root string) {
+	for path, node := range b.byPath {
+		if isPathUnder(root, path) && !b.roots.ownedElsewhere(path, root) {
+			b.removeNodeLocked(node)
+		}
+	}
 }
 
 func (b *kqueueBackend) addNodeLocked(path string, isDir bool, bt *batch) (*kqueueNode, error) {
@@ -322,7 +336,7 @@ func (b *kqueueBackend) deleteTreeLocked(path string, isDir bool, bt *batch) {
 
 func (b *kqueueBackend) sweepLocked(root string) {
 	for path, node := range b.byPath {
-		if node.gen != b.gen && isPathUnder(root, path) {
+		if node.gen != b.gen && isPathUnder(root, path) && !b.roots.ownedElsewhere(path, root) {
 			b.removeNodeLocked(node)
 		}
 	}

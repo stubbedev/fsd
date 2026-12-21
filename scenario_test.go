@@ -1,0 +1,292 @@
+package fsd
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"testing"
+	"time"
+)
+
+const (
+	stalledBuffer    = 8
+	stalledFiles     = 400
+	stalledSubdirs   = 50
+	noisyFiles       = 3000
+	controlDeadline  = 10 * time.Second
+	ancestorFileName = "a.nix"
+)
+
+func within(t *testing.T, what string, fn func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	select {
+	case <-done:
+	case <-time.After(controlDeadline):
+		t.Fatalf("%s did not return while the consumer was not draining", what)
+	}
+}
+
+func writeFiles(t *testing.T, dir string, n int) {
+	t.Helper()
+	for i := range n {
+		if err := os.WriteFile(filepath.Join(dir, strconv.Itoa(i)), []byte("x"), testFilePerm); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestAddRemoveAndCloseNeverWaitForTheConsumer(t *testing.T) {
+	dir := t.TempDir()
+	w, err := New(WithBuffer(stalledBuffer), WithPaths(Literal(dir)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFiles(t, dir, stalledFiles)
+	var subs []string
+	for i := range stalledSubdirs {
+		sub := filepath.Join(dir, "sub"+strconv.Itoa(i))
+		if err := os.Mkdir(sub, testDirPerm); err != nil {
+			t.Fatal(err)
+		}
+		subs = append(subs, Literal(sub)+"/*")
+	}
+	within(t, "Add", func() {
+		for _, pattern := range subs {
+			if err := w.Add(pattern); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	within(t, "Remove", func() {
+		if err := w.Remove(subs...); err != nil {
+			t.Error(err)
+		}
+	})
+	more := filepath.Join(dir, "more")
+	if err := os.Mkdir(more, testDirPerm); err != nil {
+		t.Fatal(err)
+	}
+	writeFiles(t, more, stalledFiles)
+	sawOverflow := false
+	deadline := time.After(testEventTimeout)
+	for !sawOverflow {
+		select {
+		case err := <-w.Errors():
+			sawOverflow = errors.Is(err, ErrOverflow)
+		case <-deadline:
+			t.Fatal("a consumer that fell behind was never told about the overflow")
+		}
+	}
+	within(t, "Close", func() {
+		if err := w.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+func TestEventsResumeAfterAnOverflow(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	fb := newFakeBackend()
+	w := newFakeWatcher(t, base, fb, WithPaths("**"), WithBuffer(2))
+	for i := range 6 {
+		fb.push(t, Create, filepath.Join(base, strconv.Itoa(i)), false)
+	}
+	select {
+	case err := <-w.Errors():
+		if !errors.Is(err, ErrOverflow) {
+			t.Fatalf("error = %v, want ErrOverflow", err)
+		}
+	case <-time.After(fakeEventTimeout):
+		t.Fatal("overflow not reported")
+	}
+	for range 2 {
+		waitEvent(t, w, fakeEventTimeout)
+	}
+	after := filepath.Join(base, "after")
+	fb.push(t, Create, after, false)
+	if ev := waitEvent(t, w, fakeEventTimeout); ev.Path != after {
+		t.Fatalf("event after overflow = %+v", ev)
+	}
+}
+
+func TestAddExtendsAWatchedRootInsteadOfResyncingIt(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	for i := range 3 {
+		if err := os.MkdirAll(filepath.Join(base, "d"+strconv.Itoa(i)), testDirPerm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fb := newFakeBackend()
+	w := newFakeWatcher(t, base, fb, WithPaths("**"))
+	before := fb.fullWatches()
+	for i := range 3 {
+		if err := w.Add(Literal(filepath.Join(base, "d"+strconv.Itoa(i))) + "/*"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := fb.fullWatches(); got != before {
+		t.Fatalf("adding patterns under a watched root resynced it %d times", got-before)
+	}
+}
+
+func TestPatternsOnEveryAncestorSeeAFileChange(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "sub")
+	if err := os.Mkdir(sub, testDirPerm); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(sub, ancestorFileName)
+	if err := os.WriteFile(file, []byte("1"), testFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	for _, fold := range []bool{false, isWindows} {
+		t.Run(fmt.Sprintf("folded=%v", fold), func(t *testing.T) {
+			w, err := New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = w.Close() }()
+			for dir := sub; filepath.Dir(dir) != dir; dir = filepath.Dir(dir) {
+				pattern := Literal(dir) + "/*"
+				if fold {
+					pattern = string(appendFold(nil, pattern))
+				}
+				if err := w.Add(pattern); err != nil {
+					t.Fatal(err)
+				}
+			}
+			drainEvents(w, testSettleTime)
+			if err := os.WriteFile(file, []byte("22"), testFilePerm); err != nil {
+				t.Fatal(err)
+			}
+			waitForEvent(t, w, testEventTimeout, func(ev Event) bool {
+				return samePath(ev.Path, file)
+			})
+		})
+	}
+}
+
+func TestEscapedMetacharactersMatchLiterally(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "odd[1]{x,y}")
+	if err := os.Mkdir(dir, testDirPerm); err != nil {
+		t.Fatal(err)
+	}
+	name := "a*b?.nix"
+	if runtime.GOOS == "windows" {
+		name = "a[b].nix"
+	}
+	w, err := New(WithPaths(Literal(dir) + "/*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	file := filepath.Join(dir, name)
+	if err := os.WriteFile(file, []byte("x"), testFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	waitForEvent(t, w, testEventTimeout, func(ev Event) bool {
+		return ev.Kind == Create && samePath(ev.Path, file)
+	})
+}
+
+func TestAnEscapedLiteralPathIsWatchedAtItsOwnRoot(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "a{b}")
+	if err := os.Mkdir(dir, testDirPerm); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "x")
+	w, err := New(WithPaths(Literal(file)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	if err := os.WriteFile(file, []byte("x"), testFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	waitForEvent(t, w, testEventTimeout, func(ev Event) bool {
+		return ev.Kind == Create && samePath(ev.Path, file)
+	})
+}
+
+func TestChangesBeforeTheWatchAreNotReported(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "sub")
+	if err := os.Mkdir(sub, testDirPerm); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "before"), []byte("x"), testFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	w, err := New(WithPaths(Literal(root)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	assertNoWatcherEvents(t, w, testQuietTime)
+}
+
+func TestAShallowPatternIgnoresANoisySibling(t *testing.T) {
+	root := t.TempDir()
+	quiet := filepath.Join(root, "quiet")
+	noisy := filepath.Join(root, "noisy", "deep")
+	for _, dir := range []string{quiet, noisy} {
+		if err := os.MkdirAll(dir, testDirPerm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w, err := New(WithPaths(Literal(root)+"/*", Literal(quiet)+"/*"), WithBuffer(noisyFiles/4))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	writeFiles(t, noisy, noisyFiles)
+	file := filepath.Join(quiet, "x")
+	if err := os.WriteFile(file, []byte("x"), testFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	waitForEvent(t, w, testEventTimeout, func(ev Event) bool {
+		return samePath(ev.Path, file)
+	})
+}
+
+func TestRemovingAnAncestorPatternKeepsANestedOne(t *testing.T) {
+	root := t.TempDir()
+	nested := filepath.Join(root, "a", "b")
+	if err := os.MkdirAll(nested, testDirPerm); err != nil {
+		t.Fatal(err)
+	}
+	ancestor := Literal(root)
+	w, err := New(WithPaths(ancestor, Literal(nested)+"/*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	if err := w.Remove(ancestor); err != nil {
+		t.Fatal(err)
+	}
+	drainEvents(w, testSettleTime)
+	file := filepath.Join(nested, "x")
+	if err := os.WriteFile(file, []byte("x"), testFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	waitForEvent(t, w, testEventTimeout, func(ev Event) bool {
+		return samePath(ev.Path, file)
+	})
+	drainEvents(w, testSettleTime)
+	if err := os.WriteFile(filepath.Join(root, "outside"), []byte("x"), testFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	assertNoWatcherEvents(t, w, testQuietTime)
+}

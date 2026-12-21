@@ -12,12 +12,17 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
 
+const nestRoots = false
+
 const (
+	fseventsFineFS         = "apfs"
+	fseventsHistoryWindow  = 5 * time.Second
 	fseventsSinceNow       = ^uint64(0)
 	fseventsFlagNoDefer    = 0x00000002
 	fseventsFlagFileEvents = 0x00000010
@@ -179,6 +184,8 @@ type fseventsRoot struct {
 	resolved string
 	prune    pruneFunc
 	startID  uint64
+	start    int64
+	coarse   bool
 }
 
 type fseventsRecord struct {
@@ -298,29 +305,45 @@ func (b *fseventsBackend) copyBatch() {
 	b.records = records
 }
 
-func (b *fseventsBackend) watch(root string, prune pruneFunc) error {
+func (b *fseventsBackend) watch(root watchRoot, prune pruneFunc) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
 		return ErrClosed
 	}
 	old := *b.snapshot.Load()
-	if i := slices.IndexFunc(old, func(r fseventsRoot) bool { return r.path == root }); i >= 0 {
+	if i := slices.IndexFunc(old, func(r fseventsRoot) bool { return r.path == root.path }); i >= 0 {
 		roots := slices.Clone(old)
 		roots[i].prune = prune
 		b.snapshot.Store(&roots)
 		return nil
 	}
-	resolved, err := filepath.EvalSymlinks(root)
+	resolved, err := filepath.EvalSymlinks(root.path)
 	if err != nil {
-		return fmt.Errorf(errFSEventsResolve, root, err)
+		return fmt.Errorf(errFSEventsResolve, root.path, err)
+	}
+	var fsStat unix.Statfs_t
+	if err := unix.Statfs(resolved, &fsStat); err != nil {
+		return fmt.Errorf(errFSEventsResolve, root.path, err)
 	}
 	startID, _, _ := libcCall(b.lib.currentEventID, 0, 0, 0, 0, 0, 0)
-	roots := append(slices.Clone(old), fseventsRoot{path: root, resolved: resolved, prune: prune, startID: uint64(startID)})
+	added := fseventsRoot{
+		path:     root.path,
+		resolved: resolved,
+		prune:    prune,
+		startID:  uint64(startID),
+		start:    time.Now().UnixNano(),
+		coarse:   unix.ByteSliceToString(fsStat.Fstypename[:]) != fseventsFineFS,
+	}
+	roots := append(slices.Clone(old), added)
 	if err := b.restartLocked(roots); err != nil {
 		return errors.Join(err, b.restartLocked(old))
 	}
 	return nil
+}
+
+func (b *fseventsBackend) extend(root watchRoot, prune pruneFunc, _ []string) error {
+	return b.watch(root, prune)
 }
 
 func (b *fseventsBackend) unwatch(root string) {
@@ -406,7 +429,7 @@ func (b *fseventsBackend) process() {
 			continue
 		}
 		path, root, ok := translate(roots, rec.path)
-		if !ok || rec.id <= root.startID {
+		if !ok || rec.id <= root.startID || predates(path, rec.flags, root) {
 			continue
 		}
 		b.classify(path, rec.flags, root.prune, bt)
@@ -414,6 +437,24 @@ func (b *fseventsBackend) process() {
 	clear(b.records)
 	b.records = b.records[:0]
 	b.deliver(bt)
+}
+
+func predates(path string, flags uint32, root *fseventsRoot) bool {
+	if flags&(fseventsItemCreated|fseventsItemModified|fseventsItemRenamed) == 0 {
+		return false
+	}
+	if time.Now().UnixNano()-root.start > int64(fseventsHistoryWindow) {
+		return false
+	}
+	var st unix.Stat_t
+	if err := unix.Lstat(path, &st); err != nil {
+		return false
+	}
+	changed := max(st.Mtim.Nano(), st.Ctim.Nano())
+	if root.coarse {
+		return changed/int64(time.Second) < root.start/int64(time.Second)
+	}
+	return changed < root.start
 }
 
 func translate(roots []fseventsRoot, reported string) (string, *fseventsRoot, bool) {

@@ -14,7 +14,8 @@ type rawEvent struct {
 type pruneFunc func(dir string) bool
 
 type backend interface {
-	watch(root string, prune pruneFunc) error
+	watch(root watchRoot, prune pruneFunc) error
+	extend(root watchRoot, prune pruneFunc, regions []string) error
 	unwatch(root string)
 	events() <-chan rawEvent
 	errors() <-chan error

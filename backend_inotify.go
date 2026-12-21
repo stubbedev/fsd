@@ -10,10 +10,14 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
+
+const nestRoots = false
 
 const (
 	inotifyInitFlags     = unix.IN_CLOEXEC | unix.IN_NONBLOCK
@@ -194,40 +198,37 @@ func (b *inotifyBackend) adoptTreeLocked(dir string) {
 	}
 }
 
-func (b *inotifyBackend) watch(root string, prune pruneFunc) error {
+func (b *inotifyBackend) watch(root watchRoot, prune pruneFunc) error {
 	var bt batch
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
 		return ErrClosed
 	}
-	err := b.syncRootLocked(root, prune, &bt)
+	err := b.syncRootLocked(root.path, rootEntry{prune: prune, subtree: root.subtree}, &bt)
 	b.mu.Unlock()
 	b.deliver(&bt)
 	return err
 }
 
-func (b *inotifyBackend) watchAdded(root string, prune pruneFunc, additions []string) error {
+func (b *inotifyBackend) extend(root watchRoot, prune pruneFunc, regions []string) error {
 	var bt batch
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
 		return ErrClosed
 	}
-	if _, ok := b.roots[root]; !ok {
-		err := b.syncRootLocked(root, prune, &bt)
+	entry := rootEntry{prune: prune, subtree: root.subtree}
+	if _, ok := b.roots[root.path]; !ok {
+		err := b.syncRootLocked(root.path, entry, &bt)
 		b.mu.Unlock()
 		b.deliver(&bt)
 		return err
 	}
-	b.roots[root] = prune
+	b.roots[root.path] = entry
 	var err error
-	for _, target := range additions {
-		if !relUnderPrefix(root, target) {
-			continue
-		}
-		if werr := b.addAddedLocked(root, target, prune, &bt); werr != nil && !errors.Is(werr, unix.ENOENT) {
-			err = werr
+	for _, region := range regions {
+		if err = b.extendLocked(root.path, region, entry, &bt); err != nil {
 			break
 		}
 	}
@@ -236,66 +237,79 @@ func (b *inotifyBackend) watchAdded(root string, prune pruneFunc, additions []st
 	return err
 }
 
-func (b *inotifyBackend) addAddedLocked(root, target string, prune pruneFunc, bt *batch) error {
-	if !samePath(root, target) {
+func (b *inotifyBackend) extendLocked(root, region string, entry rootEntry, bt *batch) error {
+	if _, watched := b.pathToWd[region]; !watched && region != root {
 		var chain []string
-		for cur := filepath.Dir(target); ; cur = filepath.Dir(cur) {
-			if _, ok := b.pathToWd[cur]; ok || samePath(cur, root) {
+		for dir := filepath.Dir(region); dir != root; dir = filepath.Dir(dir) {
+			if _, ok := b.pathToWd[dir]; ok {
 				break
 			}
-			chain = append(chain, cur)
-			parent := filepath.Dir(cur)
-			if parent == cur {
-				break
-			}
+			chain = append(chain, dir)
 		}
 		for _, dir := range slices.Backward(chain) {
 			if err := b.addWatchLocked(dir); err != nil {
-				if errors.Is(err, unix.ENOENT) {
-					return nil
-				}
-				return err
+				return ignoreGone(err)
 			}
 		}
 	}
-	return b.walkLocked(target, treeWalk{prune: prune, bt: bt, onFile: b.ignoreFile, onDir: b.ignoreDir})
+	if !entry.subtree {
+		return ignoreGone(b.addWatchLocked(region))
+	}
+	return ignoreGone(b.walkLocked(region, treeWalk{prune: entry.prune, bt: bt, onFile: b.ignoreFile, onDir: b.ignoreDir}))
+}
+
+func ignoreGone(err error) error {
+	if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) {
+		return nil
+	}
+	return err
 }
 
 func (b *inotifyBackend) unwatch(root string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	delete(b.roots, root)
 	b.removeTreeLocked(root)
+	delete(b.roots, root)
 }
 
-func (b *inotifyBackend) syncRootLocked(root string, prune pruneFunc, bt *batch) error {
+func (b *inotifyBackend) syncRootLocked(root string, entry rootEntry, bt *batch) error {
 	b.gen++
-	if err := b.walkLocked(root, treeWalk{prune: prune, bt: bt, onFile: b.ignoreFile, onDir: b.ignoreDir}); err != nil {
+	var err error
+	if entry.subtree {
+		err = b.walkLocked(root, treeWalk{prune: entry.prune, bt: bt, onFile: b.ignoreFile, onDir: b.ignoreDir})
+	} else {
+		err = b.addWatchLocked(root)
+	}
+	if err != nil {
 		if _, existed := b.roots[root]; !existed {
 			b.removeTreeLocked(root)
 		}
 		return err
 	}
-	b.roots[root] = prune
+	b.roots[root] = entry
 	b.sweepLocked(root)
 	return nil
 }
 
 func (b *inotifyBackend) resyncLocked(bt *batch) {
-	for root, prune := range b.roots {
-		if err := b.syncRootLocked(root, prune, bt); err != nil && !errors.Is(err, unix.ENOENT) {
+	for root, entry := range b.roots {
+		if err := b.syncRootLocked(root, entry, bt); err != nil && !errors.Is(err, unix.ENOENT) {
 			bt.fail(err)
 		}
 	}
 }
 
 func (b *inotifyBackend) joinPathLocked(dir string, name []byte) string {
+	return strings.Clone(b.joinViewLocked(dir, name))
+}
+
+func (b *inotifyBackend) joinViewLocked(dir string, name []byte) string {
 	b.pathBuf = append(b.pathBuf[:0], dir...)
 	if dir[len(dir)-1] != pathSep {
 		b.pathBuf = append(b.pathBuf, pathSep)
 	}
 	b.pathBuf = append(b.pathBuf, name...)
-	return string(b.pathBuf)
+	return unsafe.String(unsafe.SliceData(b.pathBuf), len(b.pathBuf)) //nolint:gosec // the view is only read before pathBuf is next written
 }
 
 func (b *inotifyBackend) addWatchLocked(dir string) error {
@@ -380,10 +394,11 @@ func (b *inotifyBackend) readDirLocked(dir string, tw treeWalk, stack []string) 
 				tw.onFile(dir, name)
 				continue
 			}
-			child := b.joinPathLocked(dir, name)
+			child := b.joinViewLocked(dir, name)
 			if tw.prune(child) {
 				continue
 			}
+			child = strings.Clone(child)
 			if err := b.addWatchLocked(child); err != nil {
 				if !errors.Is(err, unix.ENOENT) {
 					tw.bt.fail(err)
@@ -411,7 +426,7 @@ func (b *inotifyBackend) forgetLocked(path string, wd int32) {
 
 func (b *inotifyBackend) removeTreeLocked(root string) {
 	for path, w := range b.pathToWd {
-		if isPathUnder(root, path) {
+		if isPathUnder(root, path) && !b.roots.ownedElsewhere(path, root) {
 			b.rmWatchLocked(path, w.wd)
 		}
 	}
@@ -419,7 +434,7 @@ func (b *inotifyBackend) removeTreeLocked(root string) {
 
 func (b *inotifyBackend) sweepLocked(root string) {
 	for path, w := range b.pathToWd {
-		if w.gen != b.gen && isPathUnder(root, path) {
+		if w.gen != b.gen && isPathUnder(root, path) && !b.roots.ownedElsewhere(path, root) {
 			b.rmWatchLocked(path, w.wd)
 		}
 	}

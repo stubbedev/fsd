@@ -3,10 +3,19 @@
 package fsd
 
 func (r rootSet) pruneFor(path string) (pruneFunc, bool) {
-	for root, prune := range r {
+	for root, entry := range r {
 		if isPathUnder(root, path) {
-			return prune, true
+			return entry.prune, true
 		}
 	}
 	return nil, false
+}
+
+func (r rootSet) ownedElsewhere(path, except string) bool {
+	for root := range r {
+		if root != except && isPathUnder(root, path) {
+			return true
+		}
+	}
+	return false
 }

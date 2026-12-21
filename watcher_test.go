@@ -24,6 +24,7 @@ type fakeBackend struct {
 	mu         sync.Mutex
 	watched    map[string]pruneFunc
 	watchErrs  map[string]error
+	full       int
 	closedFlag bool
 }
 
@@ -36,17 +37,37 @@ func newFakeBackend() *fakeBackend {
 	}
 }
 
-func (f *fakeBackend) watch(root string, prune pruneFunc) error {
+func (f *fakeBackend) watch(root watchRoot, prune pruneFunc) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.closedFlag {
 		return ErrClosed
 	}
-	if err := f.watchErrs[root]; err != nil {
+	if err := f.watchErrs[root.path]; err != nil {
 		return err
 	}
-	f.watched[root] = prune
+	f.full++
+	f.watched[root.path] = prune
 	return nil
+}
+
+func (f *fakeBackend) extend(root watchRoot, prune pruneFunc, _ []string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closedFlag {
+		return ErrClosed
+	}
+	if err := f.watchErrs[root.path]; err != nil {
+		return err
+	}
+	f.watched[root.path] = prune
+	return nil
+}
+
+func (f *fakeBackend) fullWatches() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.full
 }
 
 func (f *fakeBackend) unwatch(root string) {

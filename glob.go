@@ -13,11 +13,11 @@ import (
 
 const (
 	slashSep       = "/"
-	backslashSep   = "\\"
 	doubleStar     = "**"
 	currentDirSeg  = "."
 	parentDirSeg   = ".."
-	metaChars      = "*?["
+	windowsEscapes = "[]{}"
+	literalEscapes = "\\*?[]{}"
 	braceOpenChar  = '{'
 	braceCloseChar = '}'
 	braceCommaChar = ','
@@ -100,7 +100,15 @@ type patSeg struct {
 }
 
 func hasMeta(s string) bool {
-	return strings.ContainsAny(s, metaChars)
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case globEscapeChar:
+			i++
+		case globStarChar, globAnyChar, globOpenChar:
+			return true
+		}
+	}
+	return false
 }
 
 func compileSegment(raw string) (*segmentMatcher, error) {
@@ -488,6 +496,12 @@ func (m *pathMatcher) allDescendantsMatched(s string) bool {
 	return false
 }
 
+func (m *pathMatcher) deep() bool {
+	return slices.ContainsFunc(m.alts, func(alt globPattern) bool {
+		return len(alt.segs) > 1 || len(alt.segs) == 1 && alt.segs[0].doubleStar
+	})
+}
+
 func expandBraces(pattern string) ([]string, error) {
 	open, closeIdx, parts := firstBraceGroup(pattern)
 	if open < 0 {
@@ -593,6 +607,53 @@ func joinAbsSlash(root string, segs []string) string {
 	return root + slashSep + strings.Join(segs, slashSep)
 }
 
+func Literal(path string) string {
+	slash := filepath.ToSlash(path)
+	var b strings.Builder
+	b.Grow(len(slash) + len(slash)/8)
+	for i := range len(slash) {
+		if strings.IndexByte(literalEscapes, slash[i]) >= 0 {
+			b.WriteByte(globEscapeChar)
+		}
+		b.WriteByte(slash[i])
+	}
+	return b.String()
+}
+
+func joinLiteralSlash(root string, segs []string) (string, error) {
+	lits := make([]string, len(segs))
+	for i, seg := range segs {
+		lit, err := unescapePattern(seg)
+		if err != nil {
+			return "", err
+		}
+		lits[i] = lit
+	}
+	return joinAbsSlash(root, lits), nil
+}
+
+func windowsSeparators(p string) string {
+	if !strings.ContainsRune(p, globEscapeChar) {
+		return p
+	}
+	var b strings.Builder
+	b.Grow(len(p))
+	for i := 0; i < len(p); i++ {
+		if p[i] != globEscapeChar {
+			b.WriteByte(p[i])
+			continue
+		}
+		if i+1 < len(p) && strings.IndexByte(windowsEscapes, p[i+1]) >= 0 {
+			b.WriteByte(p[i])
+			b.WriteByte(p[i+1])
+			i++
+			continue
+		}
+		b.WriteString(slashSep)
+	}
+	return b.String()
+}
+
 func splitSlashSegments(p string) []string {
 	parts := strings.Split(p, slashSep)
 	out := make([]string, 0, len(parts))
@@ -606,7 +667,7 @@ func splitSlashSegments(p string) []string {
 
 func normalizeAbsPattern(alt, baseSlash string) (root string, segs []string) {
 	if isWindows {
-		alt = strings.ReplaceAll(alt, backslashSep, slashSep)
+		alt = windowsSeparators(alt)
 	}
 	root, rest := cutAbsRoot(alt)
 	if root == "" {
@@ -632,6 +693,7 @@ type watchSpec struct {
 	rootSlash string
 	root      string
 	matcher   *pathMatcher
+	deep      bool
 }
 
 func (s *watchSpec) match(pathSlash string) bool {
@@ -658,7 +720,10 @@ func compileWatchPattern(raw, baseSlash string) ([]*watchSpec, error) {
 			prefix++
 		}
 		if prefix == len(segs) {
-			fullSlash := joinAbsSlash(rootMarker, segs)
+			fullSlash, err := joinLiteralSlash(rootMarker, segs)
+			if err != nil {
+				return nil, err
+			}
 			info, statErr := os.Stat(filepath.FromSlash(fullSlash))
 			switch {
 			case statErr == nil && info.IsDir():
@@ -668,7 +733,10 @@ func compileWatchPattern(raw, baseSlash string) ([]*watchSpec, error) {
 				}
 				specs = append(specs, spec)
 			case statErr == nil:
-				parent := joinAbsSlash(rootMarker, segs[:len(segs)-1])
+				parent, err := joinLiteralSlash(rootMarker, segs[:len(segs)-1])
+				if err != nil {
+					return nil, err
+				}
 				spec, err := makeWatchSpec(parent, []string{segs[len(segs)-1]})
 				if err != nil {
 					return nil, err
@@ -683,7 +751,10 @@ func compileWatchPattern(raw, baseSlash string) ([]*watchSpec, error) {
 					specs = append(specs, spec)
 					continue
 				}
-				parent := joinAbsSlash(rootMarker, segs[:len(segs)-1])
+				parent, err := joinLiteralSlash(rootMarker, segs[:len(segs)-1])
+				if err != nil {
+					return nil, err
+				}
 				base := segs[len(segs)-1]
 				spec, err := makeWatchSpec(parent, []string{base, base + slashSep + doubleStar})
 				if err != nil {
@@ -693,7 +764,10 @@ func compileWatchPattern(raw, baseSlash string) ([]*watchSpec, error) {
 			}
 			continue
 		}
-		rootSlash := joinAbsSlash(rootMarker, segs[:prefix])
+		rootSlash, err := joinLiteralSlash(rootMarker, segs[:prefix])
+		if err != nil {
+			return nil, err
+		}
 		relPattern := strings.Join(segs[prefix:], slashSep)
 		spec, err := makeWatchSpec(rootSlash, []string{relPattern})
 		if err != nil {
@@ -709,14 +783,11 @@ func makeWatchSpec(rootSlash string, relPatterns []string) (*watchSpec, error) {
 	if err != nil {
 		return nil, err
 	}
-	rootSlash = strings.TrimSuffix(rootSlash, slashSep)
-	if rootSlash == "" {
-		rootSlash = slashSep
-	}
 	return &watchSpec{
 		rootSlash: rootSlash,
 		root:      filepath.FromSlash(rootSlash),
 		matcher:   matcher,
+		deep:      matcher.deep(),
 	}, nil
 }
 

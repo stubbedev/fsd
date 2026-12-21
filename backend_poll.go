@@ -13,6 +13,8 @@ import (
 	"time"
 )
 
+const nestRoots = false
+
 const (
 	pollInterval   = time.Second
 	errPollScanMsg = "scan %q: %w"
@@ -72,9 +74,9 @@ func (b *pollBackend) close() error {
 	return nil
 }
 
-func (b *pollBackend) watch(root string, prune pruneFunc) error {
+func (b *pollBackend) watch(root watchRoot, prune pruneFunc) error {
 	seed := make(pollSnapshot)
-	if err := scanInto(seed, pollRoot{path: root, prune: prune}); err != nil {
+	if err := scanInto(seed, pollRoot{path: root.path, prune: prune}); err != nil {
 		return err
 	}
 	b.mu.Lock()
@@ -82,8 +84,27 @@ func (b *pollBackend) watch(root string, prune pruneFunc) error {
 	if b.closed {
 		return ErrClosed
 	}
-	b.roots[root] = prune
-	b.seeds[root] = seed
+	b.roots[root.path] = rootEntry{prune: prune, subtree: root.subtree}
+	b.seeds[root.path] = seed
+	return nil
+}
+
+func (b *pollBackend) extend(root watchRoot, prune pruneFunc, regions []string) error {
+	seeds := make(map[string]pollSnapshot, len(regions))
+	for _, region := range regions {
+		seed := make(pollSnapshot)
+		if err := scanInto(seed, pollRoot{path: region, prune: prune}); err != nil {
+			return err
+		}
+		seeds[region] = seed
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return ErrClosed
+	}
+	b.roots[root.path] = rootEntry{prune: prune, subtree: root.subtree}
+	maps.Copy(b.seeds, seeds)
 	return nil
 }
 
@@ -143,8 +164,8 @@ func (b *pollBackend) takeRoots() []pollRoot {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	roots := b.rootBuf[:0]
-	for path, prune := range b.roots {
-		roots = append(roots, pollRoot{path: path, prune: prune})
+	for path, entry := range b.roots {
+		roots = append(roots, pollRoot{path: path, prune: entry.prune})
 	}
 	for root, seed := range b.seeds {
 		for path := range b.snap {

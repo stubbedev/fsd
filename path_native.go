@@ -2,9 +2,9 @@
 
 package fsd
 
-type rootSet map[string]pruneFunc
-
-func isPathUnder(root, path string) bool {
-	_, ok := relUnder(root, path, pathSep)
-	return ok
+type rootEntry struct {
+	prune   pruneFunc
+	subtree bool
 }
+
+type rootSet map[string]rootEntry

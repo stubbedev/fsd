@@ -33,7 +33,7 @@ func BenchmarkBackendWatchTree(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		if err := be.watch(root, noPrune); err != nil {
+		if err := be.watch(watchRoot{path: root, subtree: true}, noPrune); err != nil {
 			b.Fatal(err)
 		}
 		_ = be.close()

@@ -14,6 +14,11 @@ func samePath(a, b string) bool {
 	return a == b
 }
 
+func isPathUnder(root, path string) bool {
+	_, ok := relUnder(root, path, pathSep)
+	return ok
+}
+
 func relUnder(root, path string, sep byte) (string, bool) {
 	if len(path) < len(root) || !samePath(path[:len(root)], root) {
 		return "", false

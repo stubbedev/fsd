@@ -23,6 +23,7 @@ const (
 	winQuitKey           = 0
 	winFirstRootKey      = 1
 	winWatchSubtree      = 1
+	winWatchShallow      = 0
 	winNotifyExtended    = 2
 	winNoNextEntry       = 0
 	winUTF16UnitSize     = 2
@@ -42,6 +43,8 @@ const (
 	errWinWait           = "wait for directory changes: %w"
 )
 
+const nestRoots = true
+
 var procReadDirectoryChangesExW = windows.NewLazySystemDLL(winKernel32).NewProc(winReadChangesExName)
 
 type winRoot struct {
@@ -49,6 +52,7 @@ type winRoot struct {
 	path      string
 	handle    windows.Handle
 	prune     pruneFunc
+	subtree   bool
 	ov        windows.Overlapped
 	bufs      [winBufCount][]byte
 	active    int
@@ -108,16 +112,28 @@ func (b *windowsBackend) close() error {
 	return nil
 }
 
-func (b *windowsBackend) watch(root string, prune pruneFunc) error {
+func (b *windowsBackend) watch(root watchRoot, prune pruneFunc) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
 		return ErrClosed
 	}
-	if r, ok := b.byPath[root]; ok {
-		r.prune = prune
-		return nil
+	if r, ok := b.byPath[root.path]; ok {
+		if r.subtree == root.subtree {
+			r.prune = prune
+			return nil
+		}
+		b.cancelLocked(r)
 	}
+	return b.openLocked(root, prune)
+}
+
+func (b *windowsBackend) extend(root watchRoot, prune pruneFunc, _ []string) error {
+	return b.watch(root, prune)
+}
+
+func (b *windowsBackend) openLocked(watched watchRoot, prune pruneFunc) error {
+	root := watched.path
 	name, err := windows.UTF16PtrFromString(root)
 	if err != nil {
 		return fmt.Errorf(errWinCreateHandle, root, err)
@@ -132,11 +148,12 @@ func (b *windowsBackend) watch(root string, prune pruneFunc) error {
 		return fmt.Errorf(errWinAssociate, root, err)
 	}
 	r := &winRoot{
-		key:    key,
-		path:   root,
-		handle: handle,
-		prune:  prune,
-		bufs:   [winBufCount][]byte{make([]byte, winReadBufSize), make([]byte, winReadBufSize)},
+		key:     key,
+		path:    root,
+		handle:  handle,
+		prune:   prune,
+		subtree: watched.subtree,
+		bufs:    [winBufCount][]byte{make([]byte, winReadBufSize), make([]byte, winReadBufSize)},
 	}
 	if err := r.read(); err != nil {
 		_ = windows.CloseHandle(handle)
@@ -165,13 +182,20 @@ func (b *windowsBackend) cancelLocked(r *winRoot) {
 	_ = windows.CancelIoEx(r.handle, &r.ov)
 }
 
+func (r *winRoot) watchSubtree() uintptr {
+	if r.subtree {
+		return winWatchSubtree
+	}
+	return winWatchShallow
+}
+
 func (r *winRoot) read() error {
 	buf := r.bufs[r.active]
 	ok, _, err := syscall.SyscallN(procReadDirectoryChangesExW.Addr(),
 		uintptr(r.handle),
 		uintptr(unsafe.Pointer(&buf[0])), //nolint:gosec // the buffer stays referenced by r until its completion is dequeued
 		uintptr(len(buf)),
-		winWatchSubtree,
+		r.watchSubtree(),
 		winWatchMask,
 		0,
 		uintptr(unsafe.Pointer(&r.ov)), //nolint:gosec // the overlapped struct lives in r until its completion is dequeued

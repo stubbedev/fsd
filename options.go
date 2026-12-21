@@ -109,7 +109,7 @@ func WithInitialEvents() Option {
 	}
 }
 
-const defaultBufferSize = 1024
+const defaultBufferSize = 16384
 
 func WithBuffer(n int) Option {
 	return func(c *config) error {
