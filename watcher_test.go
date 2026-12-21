@@ -9,6 +9,14 @@ import (
 	"time"
 )
 
+const (
+	fakeErrorBuffer  = 16
+	fakeEventBuffer  = 64
+	fakeEventTimeout = time.Second
+	fakeQuietTime    = 150 * time.Millisecond
+	fakeDebounce     = 40 * time.Millisecond
+)
+
 type fakeBackend struct {
 	eventsCh   chan rawEvent
 	errsCh     chan error
@@ -21,8 +29,8 @@ type fakeBackend struct {
 
 func newFakeBackend() *fakeBackend {
 	return &fakeBackend{
-		eventsCh:  make(chan rawEvent, 1024),
-		errsCh:    make(chan error, 16),
+		eventsCh:  make(chan rawEvent, backendEventBuffer),
+		errsCh:    make(chan error, fakeErrorBuffer),
 		watched:   make(map[string]pruneFunc),
 		watchErrs: make(map[string]error),
 	}
@@ -78,7 +86,7 @@ func (f *fakeBackend) pushErr(t *testing.T, err error) {
 
 func newFakeWatcher(tb testing.TB, base string, fb *fakeBackend, opts ...Option) *Watcher {
 	tb.Helper()
-	opts = append([]Option{WithBaseDir(base), WithBuffer(64)}, opts...)
+	opts = append([]Option{WithBaseDir(base), WithBuffer(fakeEventBuffer)}, opts...)
 	w, err := newWatcher(func() (backend, error) { return fb, nil }, opts...)
 	if err != nil {
 		tb.Fatalf("new watcher: %v", err)
@@ -125,12 +133,12 @@ func TestWatcherFilters(t *testing.T) {
 	)
 	created := filepath.Join(base, "src", "a.go")
 	fb.push(t, Create, created, false)
-	ev := waitEvent(t, w, time.Second)
+	ev := waitEvent(t, w, fakeEventTimeout)
 	if ev.Kind != Create || ev.Path != created || ev.IsDir {
 		t.Fatalf("event = %+v", ev)
 	}
 	fb.push(t, Modify, created, false)
-	ev = waitEvent(t, w, time.Second)
+	ev = waitEvent(t, w, fakeEventTimeout)
 	if ev.Kind != Modify || ev.Path != created {
 		t.Fatalf("event = %+v", ev)
 	}
@@ -139,35 +147,35 @@ func TestWatcherFilters(t *testing.T) {
 	fb.push(t, Create, filepath.Join(base, "src", "vendor", "v.go"), false)
 	fb.push(t, Create, filepath.Join(base, "other", "a.go"), false)
 	fb.push(t, Create, filepath.Join(base, "src", "b.txt"), false)
-	assertNoEvent(t, w, 150*time.Millisecond)
+	assertNoEvent(t, w, fakeQuietTime)
 }
 
 func TestWatcherAddRemove(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
 	for _, name := range []string{"a", "b"} {
-		if err := os.Mkdir(filepath.Join(base, name), 0o755); err != nil {
+		if err := os.Mkdir(filepath.Join(base, name), testDirPerm); err != nil {
 			t.Fatal(err)
 		}
 	}
 	fb := newFakeBackend()
 	w := newFakeWatcher(t, base, fb, WithPaths("a/**"))
 	fb.push(t, Create, filepath.Join(base, "a", "x.go"), false)
-	if ev := waitEvent(t, w, time.Second); ev.Path != filepath.Join(base, "a", "x.go") {
+	if ev := waitEvent(t, w, fakeEventTimeout); ev.Path != filepath.Join(base, "a", "x.go") {
 		t.Fatalf("event = %+v", ev)
 	}
 	if err := w.Add("b/**/*.go"); err != nil {
 		t.Fatal(err)
 	}
 	fb.push(t, Create, filepath.Join(base, "b", "y.go"), false)
-	if ev := waitEvent(t, w, time.Second); ev.Path != filepath.Join(base, "b", "y.go") {
+	if ev := waitEvent(t, w, fakeEventTimeout); ev.Path != filepath.Join(base, "b", "y.go") {
 		t.Fatalf("event = %+v", ev)
 	}
 	if err := w.Remove("b/**/*.go"); err != nil {
 		t.Fatal(err)
 	}
 	fb.push(t, Create, filepath.Join(base, "b", "z.go"), false)
-	assertNoEvent(t, w, 150*time.Millisecond)
+	assertNoEvent(t, w, fakeQuietTime)
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +194,7 @@ func TestWatcherMinimalRoots(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
 	nested := filepath.Join(base, "a", "b")
-	if err := os.MkdirAll(nested, 0o755); err != nil {
+	if err := os.MkdirAll(nested, testDirPerm); err != nil {
 		t.Fatal(err)
 	}
 	fb := newFakeBackend()
@@ -222,7 +230,7 @@ func TestWatcherDebounce(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
 	fb := newFakeBackend()
-	w := newFakeWatcher(t, base, fb, WithPaths("**"), WithDebounce(40*time.Millisecond))
+	w := newFakeWatcher(t, base, fb, WithPaths("**"), WithDebounce(fakeDebounce))
 	pathA := filepath.Join(base, "a.go")
 	pathB := filepath.Join(base, "b.go")
 	fb.push(t, Create, pathA, false)
@@ -231,7 +239,7 @@ func TestWatcherDebounce(t *testing.T) {
 	fb.push(t, Create, pathB, false)
 	var got []Event
 	for range 3 {
-		got = append(got, waitEvent(t, w, time.Second))
+		got = append(got, waitEvent(t, w, fakeEventTimeout))
 	}
 	if len(got) != 3 {
 		t.Fatalf("events = %v", got)
@@ -245,13 +253,13 @@ func TestWatcherDebounce(t *testing.T) {
 	if got[2].Kind != Create || got[2].Path != pathB {
 		t.Fatalf("third = %+v", got[2])
 	}
-	assertNoEvent(t, w, 120*time.Millisecond)
+	assertNoEvent(t, w, fakeQuietTime)
 }
 
 func TestWatcherInitialEvents(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
-	if err := os.Mkdir(filepath.Join(base, "sub"), 0o755); err != nil {
+	if err := os.Mkdir(filepath.Join(base, "sub"), testDirPerm); err != nil {
 		t.Fatal(err)
 	}
 	files := []string{
@@ -260,21 +268,21 @@ func TestWatcherInitialEvents(t *testing.T) {
 		filepath.Join(base, "sub", "c.go"),
 	}
 	for _, path := range files {
-		if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+		if err := os.WriteFile(path, []byte("x"), testFilePerm); err != nil {
 			t.Fatal(err)
 		}
 	}
 	fb := newFakeBackend()
 	w := newFakeWatcher(t, base, fb, WithPaths("**/*.go"), WithInitialEvents())
-	first := waitEvent(t, w, time.Second)
-	second := waitEvent(t, w, time.Second)
+	first := waitEvent(t, w, fakeEventTimeout)
+	second := waitEvent(t, w, fakeEventTimeout)
 	if first.Kind != Create || first.Path != filepath.Join(base, "a.go") || first.IsDir {
 		t.Fatalf("first = %+v", first)
 	}
 	if second.Kind != Create || second.Path != filepath.Join(base, "sub", "c.go") || second.IsDir {
 		t.Fatalf("second = %+v", second)
 	}
-	assertNoEvent(t, w, 120*time.Millisecond)
+	assertNoEvent(t, w, fakeQuietTime)
 }
 
 func TestWatcherPrune(t *testing.T) {
@@ -310,7 +318,7 @@ func TestWatcherAddErrorRollback(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
 	for _, name := range []string{"a", "b"} {
-		if err := os.Mkdir(filepath.Join(base, name), 0o755); err != nil {
+		if err := os.Mkdir(filepath.Join(base, name), testDirPerm); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -331,11 +339,11 @@ func TestWatcherAddErrorRollback(t *testing.T) {
 	}
 	fb.mu.Unlock()
 	fb.push(t, Create, filepath.Join(base, "a", "x.go"), false)
-	if ev := waitEvent(t, w, time.Second); ev.Path != filepath.Join(base, "a", "x.go") {
+	if ev := waitEvent(t, w, fakeEventTimeout); ev.Path != filepath.Join(base, "a", "x.go") {
 		t.Fatalf("event = %+v", ev)
 	}
 	fb.push(t, Create, filepath.Join(base, "b", "y.go"), false)
-	assertNoEvent(t, w, 150*time.Millisecond)
+	assertNoEvent(t, w, fakeQuietTime)
 }
 
 func TestWatcherErrors(t *testing.T) {
@@ -350,7 +358,7 @@ func TestWatcherErrors(t *testing.T) {
 		if !errors.Is(got, want) {
 			t.Fatalf("error = %v, want %v", got, want)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(fakeEventTimeout):
 		t.Fatal("timed out waiting for error")
 	}
 }
@@ -392,11 +400,11 @@ func TestWatcherUndrainedErrorsDoNotBlockEvents(t *testing.T) {
 	}
 	path := filepath.Join(base, "a.go")
 	fb.push(t, Create, path, false)
-	if ev := waitEvent(t, w, time.Second); ev.Path != path {
+	if ev := waitEvent(t, w, fakeEventTimeout); ev.Path != path {
 		t.Fatalf("event = %+v", ev)
 	}
 	var accounted uint64
-	deadline := time.After(time.Second)
+	deadline := time.After(fakeEventTimeout)
 	for accounted < sent {
 		select {
 		case err := <-w.Errors():
@@ -412,7 +420,7 @@ func TestWatcherUndrainedErrorsDoNotBlockEvents(t *testing.T) {
 			t.Fatalf("accounted for %d of %d errors", accounted, sent)
 		default:
 			fb.push(t, Create, path, false)
-			waitEvent(t, w, time.Second)
+			waitEvent(t, w, fakeEventTimeout)
 		}
 	}
 	if accounted != sent {
@@ -424,7 +432,7 @@ func TestWatcherRollbackRestoresRetainedPrune(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
 	for _, name := range []string{"a", "b"} {
-		if err := os.Mkdir(filepath.Join(base, name), 0o755); err != nil {
+		if err := os.Mkdir(filepath.Join(base, name), testDirPerm); err != nil {
 			t.Fatal(err)
 		}
 	}

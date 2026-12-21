@@ -131,7 +131,7 @@ func TestBackendWatchLifecycle(t *testing.T) {
 		if ok {
 			t.Fatal("events channel should be closed after Close")
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testEventTimeout):
 		t.Fatal("events channel not closed")
 	}
 	if err := w.Add("**/*.go"); !errors.Is(err, ErrClosed) {

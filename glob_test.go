@@ -113,11 +113,11 @@ func TestWatchSpecRoots(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
 	dir := filepath.Join(base, "src")
-	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(dir, "sub"), testDirPerm); err != nil {
 		t.Fatal(err)
 	}
 	file := filepath.Join(base, "file.txt")
-	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+	if err := os.WriteFile(file, []byte("x"), testFilePerm); err != nil {
 		t.Fatal(err)
 	}
 	baseSlash := filepath.ToSlash(base)
