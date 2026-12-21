@@ -13,9 +13,10 @@ vet:
 lint:
     golangci-lint run
 
-# Run the test suite for every package.
+# Run the test suite against the native backend and the polling backend.
 test:
     go test ./...
+    go test -tags fsd_poll ./...
 
 # Compile-check every package; the output is discarded.
 build:

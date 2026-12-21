@@ -229,60 +229,52 @@ func (w *Watcher) buildPrune(groups []*specGroup) pruneFunc {
 }
 
 func (w *Watcher) updatePatterns(oldGroups, newGroups []*specGroup) error {
+	oldRoots := backendRoots(oldGroups)
+	newRoots := backendRoots(newGroups)
 	pruneNew := w.buildPrune(newGroups)
-	pruneOld := w.buildPrune(oldGroups)
-	added, removed, retained := diffRoots(backendRoots(oldGroups), backendRoots(newGroups))
-	var unwatched, watched, refreshed []string
-	rollback := func() {
-		for _, root := range watched {
-			_ = w.be.unwatch(root)
-		}
-		for _, root := range refreshed {
-			_ = w.be.refresh(root, pruneOld)
-		}
-		for _, root := range unwatched {
-			_ = w.be.watch(root, pruneOld)
-		}
-	}
-	for _, root := range removed {
-		if err := w.be.unwatch(root); err != nil {
-			rollback()
-			return fmt.Errorf("unwatch %q: %w", root, err)
-		}
-		unwatched = append(unwatched, root)
-	}
-	for _, root := range added {
+	for i, root := range newRoots {
 		if err := w.be.watch(root, pruneNew); err != nil {
-			rollback()
+			w.restoreRoots(oldRoots, newRoots[:i], w.buildPrune(oldGroups))
 			return fmt.Errorf("watch %q: %w", root, err)
 		}
-		watched = append(watched, root)
 	}
-	for _, root := range retained {
-		if err := w.be.refresh(root, pruneNew); err != nil {
-			rollback()
-			return fmt.Errorf("refresh %q: %w", root, err)
+	for _, root := range oldRoots {
+		if !slices.Contains(newRoots, root) {
+			w.be.unwatch(root)
 		}
-		refreshed = append(refreshed, root)
 	}
 	w.specs.Store(&specSet{groups: newGroups})
 	return nil
 }
 
-func backendRoots(groups []*specGroup) map[string]struct{} {
-	var roots []string
+func (w *Watcher) restoreRoots(oldRoots, touched []string, pruneOld pruneFunc) {
+	for _, root := range touched {
+		if !slices.Contains(oldRoots, root) {
+			w.be.unwatch(root)
+			continue
+		}
+		if err := w.be.watch(root, pruneOld); err != nil {
+			w.reportError(fmt.Errorf("restore watch %q: %w", root, err))
+		}
+	}
+}
+
+func backendRoots(groups []*specGroup) []string {
+	var candidates []string
 	for _, g := range groups {
 		for _, spec := range g.specs {
-			roots = append(roots, existingDirRoot(spec.root))
+			candidates = append(candidates, existingDirRoot(spec.root))
 		}
 	}
-	out := make(map[string]struct{}, len(roots))
-	for _, root := range roots {
-		if !coveredByAny(root, roots) {
-			out[root] = struct{}{}
+	slices.Sort(candidates)
+	candidates = slices.Compact(candidates)
+	roots := candidates[:0:0]
+	for _, root := range candidates {
+		if !coveredByAny(root, candidates) {
+			roots = append(roots, root)
 		}
 	}
-	return out
+	return roots
 }
 
 func coveredByAny(root string, roots []string) bool {
@@ -292,25 +284,6 @@ func coveredByAny(root string, roots []string) bool {
 		}
 	}
 	return false
-}
-
-func diffRoots(oldRoots, newRoots map[string]struct{}) (added, removed, retained []string) {
-	for root := range newRoots {
-		if _, ok := oldRoots[root]; ok {
-			retained = append(retained, root)
-		} else {
-			added = append(added, root)
-		}
-	}
-	for root := range oldRoots {
-		if _, ok := newRoots[root]; !ok {
-			removed = append(removed, root)
-		}
-	}
-	slices.Sort(added)
-	slices.Sort(removed)
-	slices.Sort(retained)
-	return added, removed, retained
 }
 
 func existingDirRoot(path string) string {

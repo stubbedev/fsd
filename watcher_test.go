@@ -15,8 +15,6 @@ type fakeBackend struct {
 	closeOne   sync.Once
 	mu         sync.Mutex
 	watched    map[string]pruneFunc
-	refreshes  map[string]int
-	unwatched  []string
 	watchErrs  map[string]error
 	closedFlag bool
 }
@@ -26,7 +24,6 @@ func newFakeBackend() *fakeBackend {
 		eventsCh:  make(chan rawEvent, 1024),
 		errsCh:    make(chan error, 16),
 		watched:   make(map[string]pruneFunc),
-		refreshes: make(map[string]int),
 		watchErrs: make(map[string]error),
 	}
 }
@@ -44,26 +41,10 @@ func (f *fakeBackend) watch(root string, prune pruneFunc) error {
 	return nil
 }
 
-func (f *fakeBackend) refresh(root string, prune pruneFunc) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.closedFlag {
-		return ErrClosed
-	}
-	if err := f.watchErrs[root]; err != nil {
-		return err
-	}
-	f.watched[root] = prune
-	f.refreshes[root]++
-	return nil
-}
-
-func (f *fakeBackend) unwatch(root string) error {
+func (f *fakeBackend) unwatch(root string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	delete(f.watched, root)
-	f.unwatched = append(f.unwatched, root)
-	return nil
 }
 
 func (f *fakeBackend) events() <-chan rawEvent { return f.eventsCh }
@@ -405,8 +386,8 @@ func TestWatcherUndrainedErrorsDoNotBlockEvents(t *testing.T) {
 	fb := newFakeBackend()
 	w := newFakeWatcher(t, base, fb, WithPaths("**"))
 	backendErr := errors.New("backend failure")
-	extra := 3
-	for range defaultErrorBuffer + extra {
+	const sent = defaultErrorBuffer + 3
+	for range sent {
 		fb.pushErr(t, backendErr)
 	}
 	path := filepath.Join(base, "a.go")
@@ -414,28 +395,28 @@ func TestWatcherUndrainedErrorsDoNotBlockEvents(t *testing.T) {
 	if ev := waitEvent(t, w, time.Second); ev.Path != path {
 		t.Fatalf("event = %+v", ev)
 	}
-	for range defaultErrorBuffer {
-		if err := <-w.Errors(); !errors.Is(err, backendErr) {
-			t.Fatalf("error = %v, want %v", err, backendErr)
-		}
-	}
-	var dropped uint64
-	for dropped < uint64(extra) {
-		fb.push(t, Create, path, false)
-		waitEvent(t, w, time.Second)
+	var accounted uint64
+	deadline := time.After(time.Second)
+	for accounted < sent {
 		select {
 		case err := <-w.Errors():
-			var de *DroppedErrorsError
-			if !errors.As(err, &de) {
-				t.Fatalf("error = %v, want *DroppedErrorsError", err)
+			if de, ok := errors.AsType[*DroppedErrorsError](err); ok {
+				accounted += de.Count
+				continue
 			}
-			dropped += de.Count
-		case <-time.After(time.Second):
-			t.Fatalf("timed out waiting for dropped error report, have %d of %d", dropped, extra)
+			if !errors.Is(err, backendErr) {
+				t.Fatalf("error = %v, want %v", err, backendErr)
+			}
+			accounted++
+		case <-deadline:
+			t.Fatalf("accounted for %d of %d errors", accounted, sent)
+		default:
+			fb.push(t, Create, path, false)
+			waitEvent(t, w, time.Second)
 		}
 	}
-	if dropped != uint64(extra) {
-		t.Fatalf("dropped = %d, want %d", dropped, extra)
+	if accounted != sent {
+		t.Fatalf("accounted for %d errors, want %d", accounted, sent)
 	}
 }
 

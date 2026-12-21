@@ -1,4 +1,4 @@
-//go:build windows
+//go:build windows && !fsd_poll
 
 package fsd
 
@@ -6,435 +6,343 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io/fs"
+	"io"
 	"os"
-	"path/filepath"
-	"strings"
 	"sync"
 	"syscall"
 	"unicode/utf16"
 	"unicode/utf8"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
 const (
-	winWatchMask        = windows.FILE_NOTIFY_CHANGE_FILE_NAME | windows.FILE_NOTIFY_CHANGE_DIR_NAME | windows.FILE_NOTIFY_CHANGE_LAST_WRITE | windows.FILE_NOTIFY_CHANGE_SIZE | windows.FILE_NOTIFY_CHANGE_CREATION
-	winReadBufSize      = 64 * 1024
-	winPathScratchSlack = 64
-	winNotifyHeaderSize = 12
-	winNextOffsetSize   = 4
-	winActionSize       = 4
-	winNameLenSize      = 4
-	winUTF16UnitSize    = 2
-	winStopEventIndex   = windows.WAIT_OBJECT_0 + 1
-	winNoNextEntry      = 0
-	winEmptyNotify      = 0
-	errWinCreateHandle  = "open %q for watching: %w"
-	errWinCreateEvent   = "create watch event: %w"
-	errWinRead          = "read directory changes for %q: %w"
-	errWinWait          = "wait for directory changes for %q: %w"
-	errWinOverlapped    = "get overlapped result for %q: %w"
-	errWinWalk          = "scan %q: %w"
+	winWatchMask         = windows.FILE_NOTIFY_CHANGE_FILE_NAME | windows.FILE_NOTIFY_CHANGE_DIR_NAME | windows.FILE_NOTIFY_CHANGE_LAST_WRITE | windows.FILE_NOTIFY_CHANGE_SIZE
+	winShareAll          = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
+	winOpenFlags         = windows.FILE_FLAG_BACKUP_SEMANTICS | windows.FILE_FLAG_OVERLAPPED
+	winReadBufSize       = 64 * 1024
+	winPathScratchSize   = 512
+	winReadDirChunk      = 256
+	winQuitKey           = 0
+	winFirstRootKey      = 1
+	winWatchSubtree      = 1
+	winNotifyExtended    = 2
+	winNoNextEntry       = 0
+	winUTF16UnitSize     = 2
+	winExtNextOffset     = 0
+	winExtActionOffset   = 4
+	winExtAttrsOffset    = 56
+	winExtNameLenOffset  = 80
+	winExtNameOffset     = 84
+	winKernel32          = "kernel32.dll"
+	winReadChangesExName = "ReadDirectoryChangesExW"
+	errWinCreatePort     = "create completion port: %w"
+	errWinCreateHandle   = "open %q for watching: %w"
+	errWinAssociate      = "associate %q with completion port: %w"
+	errWinRead           = "read directory changes for %q: %w"
+	errWinWait           = "wait for directory changes: %w"
+	errWinWalk           = "scan %q: %w"
 )
 
+var procReadDirectoryChangesExW = windows.NewLazySystemDLL(winKernel32).NewProc(winReadChangesExName)
+
 type winRoot struct {
-	path     string
-	handle   windows.Handle
-	stop     windows.Handle
-	done     chan struct{}
-	stopOnce sync.Once
+	key       uintptr
+	path      string
+	handle    windows.Handle
+	prune     pruneFunc
+	ov        windows.Overlapped
+	bufs      [2][]byte
+	active    int
+	cancelled bool
 }
 
 type windowsBackend struct {
-	out      chan rawEvent
-	errs     chan error
-	done     chan struct{}
-	closeOne sync.Once
-	wg       sync.WaitGroup
+	sink
+	port      windows.Handle
+	closeOnce sync.Once
+	wg        sync.WaitGroup
 
-	mu     sync.Mutex
-	roots  map[string]*winRoot
-	dirs   map[string]struct{}
-	closed bool
+	mu      sync.Mutex
+	roots   map[uintptr]*winRoot
+	byPath  map[string]*winRoot
+	nextKey uintptr
+	closed  bool
+
+	scratch   []byte
+	dirStack  []string
+	loopBatch batch
 }
 
 func newBackend() (backend, error) {
-	return &windowsBackend{
-		out:   make(chan rawEvent, backendEventBuffer),
-		errs:  make(chan error, defaultErrorBuffer),
-		done:  make(chan struct{}),
-		roots: make(map[string]*winRoot),
-		dirs:  make(map[string]struct{}),
-	}, nil
+	if err := procReadDirectoryChangesExW.Find(); err != nil {
+		return nil, err
+	}
+	port, err := windows.CreateIoCompletionPort(windows.InvalidHandle, 0, 0, 1)
+	if err != nil {
+		return nil, fmt.Errorf(errWinCreatePort, err)
+	}
+	b := &windowsBackend{
+		sink:    newSink(),
+		port:    port,
+		roots:   make(map[uintptr]*winRoot),
+		byPath:  make(map[string]*winRoot),
+		nextKey: winFirstRootKey,
+		scratch: make([]byte, 0, winPathScratchSize),
+	}
+	b.wg.Go(b.loop)
+	return b, nil
 }
-
-func (b *windowsBackend) events() <-chan rawEvent { return b.out }
-
-func (b *windowsBackend) errors() <-chan error { return b.errs }
 
 func (b *windowsBackend) close() error {
-	b.closeOne.Do(func() {
+	b.closeOnce.Do(func() {
 		close(b.done)
 		b.mu.Lock()
-		roots := make([]*winRoot, 0, len(b.roots))
-		for _, r := range b.roots {
-			roots = append(roots, r)
-		}
-		b.roots = make(map[string]*winRoot)
 		b.closed = true
-		b.mu.Unlock()
-		for _, r := range roots {
-			b.stopRoot(r)
+		for _, r := range b.roots {
+			b.cancelLocked(r)
 		}
+		b.mu.Unlock()
+		_ = windows.PostQueuedCompletionStatus(b.port, 0, winQuitKey, nil)
 		b.wg.Wait()
-		close(b.out)
-		close(b.errs)
+		_ = windows.CloseHandle(b.port)
 	})
 	return nil
 }
 
-func (b *windowsBackend) stopRoot(r *winRoot) {
-	r.stopOnce.Do(func() {
-		_ = windows.SetEvent(r.stop)
-		<-r.done
-		_ = windows.CloseHandle(r.stop)
-		_ = windows.CloseHandle(r.handle)
-	})
-}
-
-func (b *windowsBackend) watch(root string, _ pruneFunc) error {
-	b.mu.Lock()
-	if b.closed {
-		b.mu.Unlock()
-		return ErrClosed
-	}
-	if _, exists := b.roots[root]; exists {
-		b.mu.Unlock()
-		return nil
-	}
-	b.mu.Unlock()
-	ptr, err := windows.UTF16PtrFromString(root)
-	if err != nil {
-		return fmt.Errorf(errWinCreateHandle, root, err)
-	}
-	handle, err := windows.CreateFile(ptr, windows.FILE_LIST_DIRECTORY, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OVERLAPPED, 0)
-	if err != nil {
-		return fmt.Errorf(errWinCreateHandle, root, err)
-	}
-	stop, err := windows.CreateEvent(nil, 1, 0, nil)
-	if err != nil {
-		_ = windows.CloseHandle(handle)
-		return fmt.Errorf(errWinCreateEvent, err)
-	}
-	r := &winRoot{path: root, handle: handle, stop: stop, done: make(chan struct{})}
-	b.mu.Lock()
-	if b.closed {
-		b.mu.Unlock()
-		_ = windows.CloseHandle(stop)
-		_ = windows.CloseHandle(handle)
-		return ErrClosed
-	}
-	if _, exists := b.roots[root]; exists {
-		b.mu.Unlock()
-		_ = windows.CloseHandle(stop)
-		_ = windows.CloseHandle(handle)
-		return nil
-	}
-	b.roots[root] = r
-	b.mu.Unlock()
-	walkErr := b.recordDirs(root)
-	if walkErr != nil {
-		b.mu.Lock()
-		delete(b.roots, root)
-		b.mu.Unlock()
-		_ = windows.CloseHandle(stop)
-		_ = windows.CloseHandle(handle)
-		return walkErr
-	}
-	b.wg.Add(1)
-	go b.runRoot(r)
-	return nil
-}
-
-func (b *windowsBackend) refresh(root string, _ pruneFunc) error {
+func (b *windowsBackend) watch(root string, prune pruneFunc) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
 		return ErrClosed
 	}
-	if _, exists := b.roots[root]; !exists {
+	if r, ok := b.byPath[root]; ok {
+		r.prune = prune
 		return nil
 	}
-	return nil
-}
-
-func (b *windowsBackend) unwatch(root string) error {
-	b.mu.Lock()
-	r, exists := b.roots[root]
-	if exists {
-		delete(b.roots, root)
-		b.forgetDirsLocked(root)
-	}
-	b.mu.Unlock()
-	if exists {
-		b.stopRoot(r)
-	}
-	return nil
-}
-
-func (b *windowsBackend) recordDirs(root string) error {
-	var dirs []string
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			if path == root {
-				return err
-			}
-			if d != nil && d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if d.IsDir() {
-			dirs = append(dirs, filepath.Clean(path))
-		}
-		return nil
-	})
+	name, err := windows.UTF16PtrFromString(root)
 	if err != nil {
-		return fmt.Errorf(errWinWalk, root, err)
+		return fmt.Errorf(errWinCreateHandle, root, err)
 	}
+	handle, err := windows.CreateFile(name, windows.FILE_LIST_DIRECTORY, winShareAll, nil, windows.OPEN_EXISTING, winOpenFlags, 0)
+	if err != nil {
+		return fmt.Errorf(errWinCreateHandle, root, err)
+	}
+	key := b.nextKey
+	if _, err := windows.CreateIoCompletionPort(handle, b.port, key, 0); err != nil {
+		_ = windows.CloseHandle(handle)
+		return fmt.Errorf(errWinAssociate, root, err)
+	}
+	r := &winRoot{
+		key:    key,
+		path:   root,
+		handle: handle,
+		prune:  prune,
+		bufs:   [2][]byte{make([]byte, winReadBufSize), make([]byte, winReadBufSize)},
+	}
+	if err := r.read(); err != nil {
+		_ = windows.CloseHandle(handle)
+		return err
+	}
+	b.nextKey++
+	b.roots[key] = r
+	b.byPath[root] = r
+	return nil
+}
+
+func (b *windowsBackend) unwatch(root string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for _, dir := range dirs {
-		b.dirs[dir] = struct{}{}
-	}
-	return nil
-}
-
-func (b *windowsBackend) forgetDirsLocked(root string) {
-	for dir := range b.dirs {
-		if isPathUnder(root, dir) {
-			delete(b.dirs, dir)
-		}
+	if r, ok := b.byPath[root]; ok {
+		b.cancelLocked(r)
 	}
 }
 
-func (b *windowsBackend) reportError(err error) {
-	select {
-	case b.errs <- err:
-	case <-b.done:
-	}
-}
-
-func (b *windowsBackend) emit(ev rawEvent) bool {
-	select {
-	case b.out <- ev:
-		return true
-	case <-b.done:
-		return false
-	}
-}
-
-func (b *windowsBackend) runRoot(r *winRoot) {
-	defer b.wg.Done()
-	defer close(r.done)
-	ev, err := windows.CreateEvent(nil, 1, 0, nil)
-	if err != nil {
-		b.reportError(fmt.Errorf(errWinCreateEvent, err))
+func (b *windowsBackend) cancelLocked(r *winRoot) {
+	if r.cancelled {
 		return
 	}
-	defer windows.CloseHandle(ev)
-	ov := &windows.Overlapped{HEvent: ev}
-	buf := make([]byte, winReadBufSize)
-	scratch := make([]byte, 0, len(r.path)+winPathScratchSlack)
+	r.cancelled = true
+	delete(b.byPath, r.path)
+	_ = windows.CancelIoEx(r.handle, &r.ov)
+}
+
+func (r *winRoot) read() error {
+	buf := r.bufs[r.active]
+	ok, _, err := syscall.SyscallN(procReadDirectoryChangesExW.Addr(),
+		uintptr(r.handle),
+		uintptr(unsafe.Pointer(&buf[0])), //nolint:gosec // the buffer stays referenced by r until its completion is dequeued
+		uintptr(len(buf)),
+		winWatchSubtree,
+		winWatchMask,
+		0,
+		uintptr(unsafe.Pointer(&r.ov)), //nolint:gosec // the overlapped struct lives in r until its completion is dequeued
+		0,
+		winNotifyExtended,
+	)
+	if ok == 0 {
+		return fmt.Errorf(errWinRead, r.path, err)
+	}
+	return nil
+}
+
+func (b *windowsBackend) loop() {
+	defer close(b.out)
+	defer close(b.errs)
+	quitting := false
 	for {
-		_ = windows.ResetEvent(ev)
-		var retlen uint32
-		readErr := windows.ReadDirectoryChanges(r.handle, &buf[0], uint32(len(buf)), true, winWatchMask, &retlen, ov, 0)
-		if readErr != nil && !errors.Is(readErr, syscall.Errno(windows.ERROR_IO_PENDING)) {
-			b.reportError(fmt.Errorf(errWinRead, r.path, readErr))
-			return
-		}
-		if readErr == nil {
-			if retlen == winEmptyNotify {
-				b.reportError(ErrOverflow)
-				continue
-			}
-			if !b.processBuffer(r.path, buf[:retlen], &scratch) {
-				return
-			}
-			continue
-		}
-		index, waitErr := windows.WaitForMultipleObjects([]windows.Handle{ev, r.stop}, false, windows.INFINITE)
-		if waitErr != nil {
-			b.reportError(fmt.Errorf(errWinWait, r.path, waitErr))
-			return
-		}
-		if index == winStopEventIndex {
-			_ = windows.CancelIoEx(r.handle, ov)
-			var cancelled uint32
-			_ = windows.GetOverlappedResult(r.handle, ov, &cancelled, true)
-			return
-		}
 		var n uint32
-		if err := windows.GetOverlappedResult(r.handle, ov, &n, false); err != nil {
-			b.reportError(fmt.Errorf(errWinOverlapped, r.path, err))
+		var key uintptr
+		var ov *windows.Overlapped
+		err := windows.GetQueuedCompletionStatus(b.port, &n, &key, &ov, windows.INFINITE)
+		switch {
+		case ov != nil:
+			b.complete(key, n, err)
+		case err != nil:
+			b.reportError(fmt.Errorf(errWinWait, err))
 			return
+		case key == winQuitKey:
+			quitting = true
 		}
-		if n == winEmptyNotify {
-			b.reportError(ErrOverflow)
-			continue
-		}
-		if !b.processBuffer(r.path, buf[:n], &scratch) {
+		if quitting && b.rootCount() == 0 {
 			return
 		}
 	}
 }
 
-func (b *windowsBackend) processBuffer(root string, buf []byte, scratch *[]byte) bool {
-	type pendingRename struct {
-		path  string
-		isDir bool
+func (b *windowsBackend) rootCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.roots)
+}
+
+func (b *windowsBackend) complete(key uintptr, n uint32, ioErr error) {
+	bt := &b.loopBatch
+	b.mu.Lock()
+	r := b.roots[key]
+	if r == nil {
+		b.mu.Unlock()
+		return
 	}
-	var pending *pendingRename
-	for off := 0; off+winNotifyHeaderSize <= len(buf); {
-		next := binary.LittleEndian.Uint32(buf[off:])
-		action := binary.LittleEndian.Uint32(buf[off+winNextOffsetSize:])
-		nameLen := binary.LittleEndian.Uint32(buf[off+winActionSize+winNextOffsetSize:])
-		nameStart := off + winNotifyHeaderSize
-		if nameStart+int(nameLen) > len(buf) {
-			break
+	if r.cancelled || ioErr != nil {
+		b.releaseLocked(r)
+		b.mu.Unlock()
+		if !r.cancelled {
+			b.reportError(fmt.Errorf(errWinRead, r.path, ioErr))
 		}
-		name := appendUTF16Path((*scratch)[:0], root, buf[nameStart:nameStart+int(nameLen)])
-		path := string(name)
-		*scratch = name[:0]
+		return
+	}
+	filled := r.bufs[r.active][:n]
+	r.active ^= 1
+	if err := r.read(); err != nil {
+		bt.fail(err)
+		b.cancelLocked(r)
+	}
+	prune := r.prune
+	b.mu.Unlock()
+	if n == 0 {
+		bt.fail(ErrOverflow)
+	} else {
+		b.parse(r.path, prune, filled, bt)
+	}
+	b.deliver(bt)
+}
+
+func (b *windowsBackend) releaseLocked(r *winRoot) {
+	_ = windows.CloseHandle(r.handle)
+	delete(b.roots, r.key)
+	if b.byPath[r.path] == r {
+		delete(b.byPath, r.path)
+	}
+}
+
+func (b *windowsBackend) parse(root string, prune pruneFunc, buf []byte, bt *batch) {
+	for off := 0; off+winExtNameOffset <= len(buf); {
+		rec := buf[off:]
+		next := binary.LittleEndian.Uint32(rec[winExtNextOffset:])
+		action := binary.LittleEndian.Uint32(rec[winExtActionOffset:])
+		isDir := binary.LittleEndian.Uint32(rec[winExtAttrsOffset:])&windows.FILE_ATTRIBUTE_DIRECTORY != 0
+		nameLen := int(binary.LittleEndian.Uint32(rec[winExtNameLenOffset:]))
+		if winExtNameOffset+nameLen > len(rec) {
+			return
+		}
+		b.scratch = appendUTF16Path(b.scratch[:0], root, rec[winExtNameOffset:winExtNameOffset+nameLen])
+		path := string(b.scratch)
 		switch action {
-		case windows.FILE_ACTION_ADDED:
-			isDir := b.isOrAddDir(path, true)
-			if !b.emit(rawEvent{path: path, kind: Create, isDir: isDir}) {
-				return false
-			}
-		case windows.FILE_ACTION_REMOVED:
-			isDir := b.removeDir(path)
-			if !b.emit(rawEvent{path: path, kind: Delete, isDir: isDir}) {
-				return false
-			}
-		case windows.FILE_ACTION_MODIFIED:
-			isDir := b.isDir(path)
-			if !b.emit(rawEvent{path: path, kind: Modify, isDir: isDir}) {
-				return false
-			}
-		case windows.FILE_ACTION_RENAMED_OLD_NAME:
-			isDir := b.removeDir(path)
-			pending = &pendingRename{path: path, isDir: isDir}
-		case windows.FILE_ACTION_RENAMED_NEW_NAME:
-			isDir := false
-			if pending != nil {
-				isDir = pending.isDir
-				if !b.emit(rawEvent{path: pending.path, kind: Delete, isDir: pending.isDir}) {
-					return false
-				}
-				if pending.isDir {
-					b.renameDir(path, pending.path)
-				}
-				pending = nil
-			} else if info, err := os.Stat(path); err == nil && info.IsDir() {
-				isDir = true
-			}
+		case windows.FILE_ACTION_ADDED, windows.FILE_ACTION_RENAMED_NEW_NAME:
+			bt.add(path, Create, isDir)
 			if isDir {
-				b.addDir(path)
+				b.adoptTree(path, prune, bt)
 			}
-			if !b.emit(rawEvent{path: path, kind: Create, isDir: isDir}) {
-				return false
+		case windows.FILE_ACTION_REMOVED, windows.FILE_ACTION_RENAMED_OLD_NAME:
+			bt.add(path, Delete, isDir)
+		case windows.FILE_ACTION_MODIFIED:
+			if !isDir {
+				bt.add(path, Modify, false)
 			}
 		}
 		if next == winNoNextEntry {
-			break
+			return
 		}
 		off += int(next)
 	}
-	if pending != nil {
-		if !b.emit(rawEvent{path: pending.path, kind: Delete, isDir: pending.isDir}) {
-			return false
-		}
-	}
-	return true
 }
 
-func appendUTF16Path(dst []byte, root string, b []byte) []byte {
+func (b *windowsBackend) adoptTree(root string, prune pruneFunc, bt *batch) {
+	if prune(root) {
+		return
+	}
+	stack := append(b.dirStack[:0], root)
+	for len(stack) > 0 {
+		dir := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		var err error
+		stack, err = adoptDir(dir, prune, bt, stack)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			bt.fail(fmt.Errorf(errWinWalk, dir, err))
+		}
+	}
+	b.dirStack = stack[:0]
+}
+
+func adoptDir(dir string, prune pruneFunc, bt *batch, stack []string) ([]string, error) {
+	f, err := os.Open(dir) //nolint:gosec // dir lies under a watched root
+	if err != nil {
+		return stack, err
+	}
+	defer f.Close()
+	for {
+		entries, err := f.ReadDir(winReadDirChunk)
+		for _, entry := range entries {
+			path := dir + string(pathSep) + entry.Name()
+			isDir := entry.IsDir()
+			bt.add(path, Create, isDir)
+			if isDir && !prune(path) {
+				stack = append(stack, path)
+			}
+		}
+		if err == io.EOF {
+			return stack, nil
+		}
+		if err != nil {
+			return stack, err
+		}
+	}
+}
+
+func appendUTF16Path(dst []byte, root string, name []byte) []byte {
 	dst = append(dst, root...)
 	if len(root) > 0 && root[len(root)-1] != pathSep {
 		dst = append(dst, pathSep)
 	}
-	for i := 0; i+1 < len(b); i += winUTF16UnitSize {
-		u := binary.LittleEndian.Uint16(b[i:])
-		r := rune(u)
-		if utf16.IsSurrogate(r) && i+3 < len(b) {
-			u2 := binary.LittleEndian.Uint16(b[i+winUTF16UnitSize:])
-			r = utf16.DecodeRune(r, rune(u2))
+	for i := 0; i+1 < len(name); i += winUTF16UnitSize {
+		r := rune(binary.LittleEndian.Uint16(name[i:]))
+		if utf16.IsSurrogate(r) && i+3 < len(name) {
+			r = utf16.DecodeRune(r, rune(binary.LittleEndian.Uint16(name[i+winUTF16UnitSize:])))
 			i += winUTF16UnitSize
 		}
 		dst = utf8.AppendRune(dst, r)
 	}
 	return dst
-}
-
-func (b *windowsBackend) isDir(path string) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	_, ok := b.dirs[filepath.Clean(path)]
-	return ok
-}
-
-func (b *windowsBackend) isOrAddDir(path string, statIfMissing bool) bool {
-	clean := filepath.Clean(path)
-	b.mu.Lock()
-	_, ok := b.dirs[clean]
-	b.mu.Unlock()
-	if ok {
-		return true
-	}
-	if !statIfMissing {
-		return false
-	}
-	info, err := os.Stat(path)
-	if err != nil || !info.IsDir() {
-		return false
-	}
-	b.addDir(clean)
-	return true
-}
-
-func (b *windowsBackend) addDir(path string) {
-	b.mu.Lock()
-	b.dirs[filepath.Clean(path)] = struct{}{}
-	b.mu.Unlock()
-}
-
-func (b *windowsBackend) removeDir(path string) bool {
-	clean := filepath.Clean(path)
-	b.mu.Lock()
-	_, ok := b.dirs[clean]
-	delete(b.dirs, clean)
-	b.mu.Unlock()
-	return ok
-}
-
-func (b *windowsBackend) renameDir(newPath, oldPath string) {
-	oldClean := filepath.Clean(oldPath)
-	newClean := filepath.Clean(newPath)
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	prefix := oldClean + string(pathSep)
-	moved := make(map[string]struct{})
-	for dir := range b.dirs {
-		if dir == oldClean || strings.HasPrefix(dir, prefix) {
-			moved[newClean+strings.TrimPrefix(dir, oldClean)] = struct{}{}
-			delete(b.dirs, dir)
-		}
-	}
-	for dir := range moved {
-		b.dirs[dir] = struct{}{}
-	}
-	b.dirs[newClean] = struct{}{}
 }

@@ -118,15 +118,23 @@ never watched. Excluded subtrees whose pattern covers all descendants, such as
 
 ## Platform notes
 
-- Linux: one inotify watch is kept per directory. New directories are watched
-  as soon as they appear; directories moved in with existing contents produce
-  create events for the contents. Queue overflow reports `fsd.ErrOverflow` and
-  re-arms watches.
+- Linux: one inotify watch is kept per directory, read through the Go runtime
+  poller. New directories are watched as soon as they appear; directories
+  moved in with existing contents produce create events for the contents.
+  Queue overflow reports `fsd.ErrOverflow` and re-arms watches.
 - macOS and BSD: kqueue requires an open descriptor per watched directory and
-  regular file. Directory changes are detected by comparing directory listings.
-- Windows: one recursive `ReadDirectoryChangesW` handle is used per watch root.
-  The directory set is tracked for `IsDir` on removals and renames.
-- The polling fallback scans once per second.
+  regular file. Directory changes are detected by comparing directory
+  listings. Registrations are batched into one `kevent` call where the OS
+  supports `EV_RECEIPT`.
+- Windows: one recursive `ReadDirectoryChangesExW` handle per watch root, all
+  completed through a single I/O completion port. Each notification carries
+  the file attributes, so `IsDir` needs no extra lookups. Requires Windows 10
+  1709 or later.
+- The polling fallback scans once per second. Build with `-tags fsd_poll` to
+  use it on any platform, for example on network filesystems where kernel
+  notifications do not fire.
+- On every platform, removing a watch pattern drops the kernel watches that no
+  remaining pattern needs.
 - Symbolic links to directories are not followed.
 
 ## Development
@@ -135,5 +143,6 @@ never watched. Excluded subtrees whose pattern covers all descendants, such as
 just check
 ```
 
-`just check` runs vet, golangci-lint, tests and a build check. The flake
+`just check` runs vet, golangci-lint, tests (for the native backend and the
+polling backend) and a build check. The flake
 provides the pinned Go toolchain and tools: `nix develop`, or `direnv allow`.
