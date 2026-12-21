@@ -194,7 +194,7 @@ func (p *rootPlan) add(specs []*watchSpec) *planChange {
 		region := spec.existing
 		subtree := spec.needsSubtree()
 		owner, ownerKey := p.owner(region)
-		if owner == nil {
+		if owner == nil || crossesLink(owner.path, region) {
 			key := string(appendFold(nil, region))
 			r := &watchRoot{path: region, subtree: subtree}
 			p.roots[key] = r
@@ -236,7 +236,7 @@ func (p *rootPlan) owner(region string) (*watchRoot, string) {
 
 func (p *rootPlan) absorb(r *watchRoot, key string, change *planChange) {
 	for other, nested := range p.roots {
-		if other == key || !isPathUnder(r.path, nested.path) {
+		if other == key || !isPathUnder(r.path, nested.path) || crossesLink(r.path, nested.path) {
 			continue
 		}
 		r.subtree = true
@@ -269,6 +269,20 @@ func (p *rootPlan) revert(change *planChange) {
 		r := before
 		p.roots[key] = &r
 	}
+}
+
+func crossesLink(root, path string) bool {
+	for dir := path; !samePath(dir, root); {
+		if info, err := os.Lstat(dir); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return false
+		}
+		dir = parent
+	}
+	return false
 }
 
 func existingDirRoot(path string) string {

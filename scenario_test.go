@@ -612,3 +612,33 @@ func TestAFlushOnlyWatcherReportsAnOverflowOnFlush(t *testing.T) {
 		t.Fatal("an overflow past the buffer was not reported by the time flush returned")
 	}
 }
+
+func TestAPatternBehindASymlinkInsideAWatchedDirectoryIsSeen(t *testing.T) {
+	for _, parent := range []string{"/*", "/**"} {
+		t.Run(parent, func(t *testing.T) {
+			base := t.TempDir()
+			target := filepath.Join(base, "target", "sub")
+			if err := os.MkdirAll(target, testDirPerm); err != nil {
+				t.Fatal(err)
+			}
+			tree := filepath.Join(base, "tree")
+			if err := os.Mkdir(tree, testDirPerm); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(tree, "link")
+			if err := os.Symlink(filepath.Join(base, "target"), link); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+			w, err := New(WithPaths(Literal(tree)+parent, Literal(filepath.Join(link, "sub"))+"/*"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = w.Close() }()
+			if err := os.WriteFile(filepath.Join(target, "f"), []byte("1"), testFilePerm); err != nil {
+				t.Fatal(err)
+			}
+			file := filepath.Join(link, "sub", "f")
+			waitForEvent(t, w, testEventTimeout, func(ev Event) bool { return ev.Kind == Create && samePath(ev.Path, file) })
+		})
+	}
+}

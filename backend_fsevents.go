@@ -481,18 +481,23 @@ func predates(path string, flags uint32, root *fseventsRoot) bool {
 }
 
 func translate(roots []fseventsRoot, reported string) (string, *fseventsRoot, bool) {
+	var owner *fseventsRoot
+	var ownerRel string
 	for i := range roots {
 		r := &roots[i]
 		rel, ok := relUnder(r.resolved, reported, pathSep)
-		if !ok {
-			continue
+		if ok && (owner == nil || len(r.resolved) > len(owner.resolved)) {
+			owner, ownerRel = r, rel
 		}
-		if rel == "" {
-			return r.path, r, true
-		}
-		return r.path + string(pathSep) + rel, r, true
 	}
-	return "", nil, false
+	switch {
+	case owner == nil:
+		return "", nil, false
+	case ownerRel == "":
+		return owner.path, owner, true
+	default:
+		return owner.path + string(pathSep) + ownerRel, owner, true
+	}
 }
 
 func (b *fseventsBackend) classify(path string, f uint32, prune pruneFunc, bt *batch) {
