@@ -232,20 +232,67 @@ func (w *Watcher) buildPrune(groups []*specGroup) pruneFunc {
 	}
 }
 
+type addedWatcher interface {
+	watchAdded(root string, prune pruneFunc, additions []string) error
+}
+
+func addedSpecRoots(oldGroups, newGroups []*specGroup) ([]string, bool) {
+	for _, g := range oldGroups {
+		if !slices.ContainsFunc(newGroups, func(n *specGroup) bool { return n.raw == g.raw }) {
+			return nil, false
+		}
+	}
+	old := make(map[string]bool, len(oldGroups))
+	for _, g := range oldGroups {
+		old[g.raw] = true
+	}
+	var roots []string
+	for _, g := range newGroups {
+		if old[g.raw] {
+			continue
+		}
+		for _, spec := range g.specs {
+			roots = append(roots, existingDirRoot(spec.root))
+		}
+	}
+	return roots, true
+}
+
+func relUnderPrefix(root, path string) bool {
+	if samePath(root, path) {
+		return true
+	}
+	_, ok := relUnder(root, path, pathSep)
+	return ok
+}
+
 func (w *Watcher) updatePatterns(oldGroups, newGroups []*specGroup) error {
 	oldRoots := backendRoots(oldGroups)
 	newRoots := backendRoots(newGroups)
 	pruneNew := w.buildPrune(newGroups)
+	addedRoots, addedOnly := addedSpecRoots(oldGroups, newGroups)
+	aw, hasAddedWatcher := w.be.(addedWatcher)
 	for i, root := range newRoots {
+		if addedOnly && hasAddedWatcher {
+			if err := aw.watchAdded(root, pruneNew, addedRoots); err != nil {
+				w.restoreRoots(oldRoots, newRoots[:i], w.buildPrune(oldGroups))
+				return fmt.Errorf(errWatchRootMsg, root, err)
+			}
+			continue
+		}
 		if err := w.be.watch(root, pruneNew); err != nil {
 			w.restoreRoots(oldRoots, newRoots[:i], w.buildPrune(oldGroups))
 			return fmt.Errorf(errWatchRootMsg, root, err)
 		}
 	}
 	for _, root := range oldRoots {
-		if !slices.Contains(newRoots, root) {
-			w.be.unwatch(root)
+		if slices.Contains(newRoots, root) {
+			continue
 		}
+		if slices.ContainsFunc(newRoots, func(n string) bool { return relUnderPrefix(n, root) }) {
+			continue
+		}
+		w.be.unwatch(root)
 	}
 	w.specs.Store(&specSet{groups: newGroups})
 	return nil

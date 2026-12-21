@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 
 	"golang.org/x/sys/unix"
@@ -203,6 +204,60 @@ func (b *inotifyBackend) watch(root string, prune pruneFunc) error {
 	b.mu.Unlock()
 	b.deliver(&bt)
 	return err
+}
+
+func (b *inotifyBackend) watchAdded(root string, prune pruneFunc, additions []string) error {
+	var bt batch
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return ErrClosed
+	}
+	if _, ok := b.roots[root]; !ok {
+		err := b.syncRootLocked(root, prune, &bt)
+		b.mu.Unlock()
+		b.deliver(&bt)
+		return err
+	}
+	b.roots[root] = prune
+	var err error
+	for _, target := range additions {
+		if !relUnderPrefix(root, target) {
+			continue
+		}
+		if werr := b.addAddedLocked(root, target, prune, &bt); werr != nil && !errors.Is(werr, unix.ENOENT) {
+			err = werr
+			break
+		}
+	}
+	b.mu.Unlock()
+	b.deliver(&bt)
+	return err
+}
+
+func (b *inotifyBackend) addAddedLocked(root, target string, prune pruneFunc, bt *batch) error {
+	if !samePath(root, target) {
+		var chain []string
+		for cur := filepath.Dir(target); ; cur = filepath.Dir(cur) {
+			if _, ok := b.pathToWd[cur]; ok || samePath(cur, root) {
+				break
+			}
+			chain = append(chain, cur)
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+		}
+		for i := len(chain) - 1; i >= 0; i-- {
+			if err := b.addWatchLocked(chain[i]); err != nil {
+				if errors.Is(err, unix.ENOENT) {
+					return nil
+				}
+				return err
+			}
+		}
+	}
+	return b.walkLocked(target, treeWalk{prune: prune, bt: bt, onFile: b.ignoreFile, onDir: b.ignoreDir})
 }
 
 func (b *inotifyBackend) unwatch(root string) {
