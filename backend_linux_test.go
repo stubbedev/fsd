@@ -144,3 +144,36 @@ func TestLinuxWithoutModifyNoDirectoryAsksForWrites(t *testing.T) {
 		t.Fatal("a watcher that drops modify events asks the kernel for them")
 	}
 }
+
+func TestLinuxAMissingLiteralPathWatchesOnlyWhatItBecomes(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "later.nix")
+	sub := filepath.Join(dir, "later")
+	w, err := New(WithPaths(Literal(file), Literal(sub)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	b := inotifyOf(t, w)
+	if dw, _ := watchOf(b, dir); dw.mask&unix.IN_MODIFY != 0 {
+		t.Fatal("a directory awaiting a literal path asks for every write in it")
+	}
+	if err := os.WriteFile(file, []byte("1"), testFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(sub, testDirPerm); err != nil {
+		t.Fatal(err)
+	}
+	waitForEvent(t, w, testEventTimeout, func(ev Event) bool { return ev.Kind == Create && samePath(ev.Path, sub) })
+	drainEvents(w, testSettleTime)
+	if err := w.Add(Literal(filepath.Join(dir, "other"))); err != nil {
+		t.Fatal(err)
+	}
+	if fw, ok := watchOf(b, file); !ok || !fw.file {
+		t.Fatal("the created literal file has no watch of its own")
+	}
+	sw, ok := watchOf(b, sub)
+	if !ok || sw.file || sw.mask&unix.IN_ONLYDIR == 0 {
+		t.Fatalf("the created literal directory is watched as %+v, want a directory watch", sw)
+	}
+}

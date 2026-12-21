@@ -345,7 +345,8 @@ func (b *inotifyBackend) addWatchLocked(dir string) error {
 	if b.hints.modifiesChildren(dir) {
 		mask |= unix.IN_MODIFY
 	}
-	if w, exists := b.pathToWd[dir]; !exists || w.mask != mask {
+	if w, exists := b.pathToWd[dir]; !exists || w.file || w.mask != mask {
+		w = inotifyWatch{}
 		wd, err := unix.InotifyAddWatch(b.fd, dir, mask)
 		if err != nil {
 			return fmt.Errorf(errInotifyAddWatch, dir, err)
@@ -375,9 +376,18 @@ func (b *inotifyBackend) addWatchLocked(dir string) error {
 }
 
 func (b *inotifyBackend) addFileWatchLocked(path string) error {
-	if w, exists := b.pathToWd[path]; exists && w.file {
-		w.gen = b.gen
-		b.pathToWd[path] = w
+	if w, exists := b.pathToWd[path]; exists {
+		if w.file {
+			w.gen = b.gen
+			b.pathToWd[path] = w
+		}
+		return nil
+	}
+	var st unix.Stat_t
+	if err := unix.Stat(path, &st); err != nil {
+		return ignoreGone(fmt.Errorf(errInotifyAddWatch, path, err))
+	}
+	if st.Mode&unix.S_IFMT == unix.S_IFDIR {
 		return nil
 	}
 	wd, err := unix.InotifyAddWatch(b.fd, path, inotifyFileMask)

@@ -767,6 +767,7 @@ func compileWatchPattern(raw, baseSlash string) ([]*watchSpec, error) {
 				if err != nil {
 					return nil, err
 				}
+				spec.literalFile = filepath.Base(fullSlash)
 				specs = append(specs, spec)
 			}
 			continue

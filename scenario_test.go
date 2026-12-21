@@ -363,3 +363,45 @@ func TestALiteralFileReportsEditsReplacementAndRecreation(t *testing.T) {
 	write("66")
 	waitForEvent(t, w, testEventTimeout, is(Modify))
 }
+
+func TestALiteralFileCreatedAfterTheWatchReportsEdits(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "later.yaml")
+	w, err := New(WithPaths(Literal(file)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	if err := os.WriteFile(file, []byte("1"), testFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	waitForEvent(t, w, testEventTimeout, func(ev Event) bool { return ev.Kind == Create && samePath(ev.Path, file) })
+	drainEvents(w, testSettleTime)
+	if err := os.WriteFile(file, []byte("22"), testFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	waitForEvent(t, w, testEventTimeout, func(ev Event) bool { return ev.Kind == Modify && samePath(ev.Path, file) })
+}
+
+func TestALiteralPathCreatedAsADirectoryReportsItsChildren(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "later")
+	w, err := New(WithPaths(Literal(dir)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	if err := os.Mkdir(dir, testDirPerm); err != nil {
+		t.Fatal(err)
+	}
+	waitForEvent(t, w, testEventTimeout, func(ev Event) bool { return ev.Kind == Create && samePath(ev.Path, dir) })
+	child := filepath.Join(dir, "child")
+	if err := os.WriteFile(child, []byte("1"), testFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	waitForEvent(t, w, testEventTimeout, func(ev Event) bool { return ev.Kind == Create && samePath(ev.Path, child) })
+	drainEvents(w, testSettleTime)
+	if err := os.WriteFile(child, []byte("22"), testFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	waitForEvent(t, w, testEventTimeout, func(ev Event) bool { return ev.Kind == Modify && samePath(ev.Path, child) })
+}
