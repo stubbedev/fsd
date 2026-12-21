@@ -2,7 +2,7 @@ package fsd
 
 const (
 	defaultErrorBuffer = 64
-	backendEventBuffer = 1024
+	backendEventBuffer = 64
 )
 
 type rawEvent struct {
