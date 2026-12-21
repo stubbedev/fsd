@@ -136,7 +136,7 @@ func (b *windowsBackend) watch(root watchRoot, prune pruneFunc) error {
 	return b.openLocked(root, prune)
 }
 
-func (b *windowsBackend) extend(root watchRoot, prune pruneFunc, _ []string) error {
+func (b *windowsBackend) extend(root watchRoot, prune pruneFunc, _ []watchRegion) error {
 	return b.watch(root, prune)
 }
 

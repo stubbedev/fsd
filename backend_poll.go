@@ -79,17 +79,36 @@ func (b *pollBackend) close() error {
 }
 
 func (b *pollBackend) watch(root watchRoot, prune pruneFunc) error {
-	return b.seed(root, prune, []string{root.path})
+	kind := regionDir
+	if root.subtree {
+		kind = regionTree
+	}
+	return b.seed(root, prune, []watchRegion{{path: root.path, kind: kind}})
 }
 
-func (b *pollBackend) extend(root watchRoot, prune pruneFunc, regions []string) error {
+func (b *pollBackend) extend(root watchRoot, prune pruneFunc, regions []watchRegion) error {
 	return b.seed(root, prune, regions)
 }
 
-func (b *pollBackend) seed(root watchRoot, prune pruneFunc, regions []string) error {
+func (b *pollBackend) seed(root watchRoot, prune pruneFunc, regions []watchRegion) error {
 	seen := make(pollSnapshot)
 	for _, region := range regions {
-		if err := scanInto(seen, pollRoot{path: region, prune: prune, subtree: root.subtree}); err != nil {
+		if region.kind == regionFile {
+			if err := statInto(seen, region.path); err != nil {
+				return err
+			}
+			continue
+		}
+		if region.kind == regionTree {
+			info, err := os.Lstat(region.path)
+			if errors.Is(err, fs.ErrNotExist) || err == nil && !info.IsDir() {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf(errPollScanMsg, region.path, err)
+			}
+		}
+		if err := scanInto(seen, pollRoot{path: region.path, prune: prune, subtree: region.kind == regionTree}); err != nil {
 			return err
 		}
 	}
@@ -107,6 +126,18 @@ func (b *pollBackend) unwatch(root string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(b.roots, root)
+}
+
+func statInto(snap pollSnapshot, path string) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf(errPollScanMsg, path, err)
+	}
+	snap[path] = pollEntry{isDir: info.IsDir(), size: info.Size(), mod: info.ModTime()}
+	return nil
 }
 
 func scanInto(snap pollSnapshot, root pollRoot) error {

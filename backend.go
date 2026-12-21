@@ -20,9 +20,22 @@ type kernelHints interface {
 	reportsModify() bool
 }
 
+type regionKind uint8
+
+const (
+	regionDir regionKind = iota
+	regionTree
+	regionFile
+)
+
+type watchRegion struct {
+	path string
+	kind regionKind
+}
+
 type backend interface {
 	watch(root watchRoot, prune pruneFunc) error
-	extend(root watchRoot, prune pruneFunc, regions []string) error
+	extend(root watchRoot, prune pruneFunc, regions []watchRegion) error
 	unwatch(root string)
 	events() <-chan rawEvent
 	errors() <-chan error

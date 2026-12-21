@@ -2,6 +2,8 @@
 
 package fsd
 
+import "path/filepath"
+
 func (r rootSet) pruneFor(path string) (pruneFunc, bool) {
 	for root, entry := range r {
 		if isPathUnder(root, path) {
@@ -18,4 +20,11 @@ func (r rootSet) ownedElsewhere(path, except string) bool {
 		}
 	}
 	return false
+}
+
+func (r watchRegion) dir() string {
+	if r.kind == regionFile {
+		return filepath.Dir(r.path)
+	}
+	return r.path
 }

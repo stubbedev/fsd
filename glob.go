@@ -702,6 +702,28 @@ func (s *watchSpec) needsSubtree() bool {
 	return s.deep || !samePath(s.existing, filepath.Clean(s.root))
 }
 
+func (s *watchSpec) region() watchRegion {
+	root := filepath.Clean(s.root)
+	switch {
+	case !samePath(s.existing, root):
+		return watchRegion{path: nextToward(s.existing, root), kind: regionTree}
+	case s.literalFile != "":
+		return watchRegion{path: filepath.Join(root, s.literalFile), kind: regionFile}
+	case s.deep:
+		return watchRegion{path: root, kind: regionTree}
+	default:
+		return watchRegion{path: root, kind: regionDir}
+	}
+}
+
+func nextToward(ancestor, path string) string {
+	rest := strings.TrimLeft(path[len(ancestor):], string(filepath.Separator))
+	if i := strings.IndexByte(rest, filepath.Separator); i >= 0 {
+		rest = rest[:i]
+	}
+	return filepath.Join(ancestor, rest)
+}
+
 func (s *watchSpec) match(pathSlash string) bool {
 	rel, ok := relUnder(s.rootSlash, pathSlash, slashSep[0])
 	if !ok || rel == "" {

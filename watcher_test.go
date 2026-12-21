@@ -51,7 +51,7 @@ func (f *fakeBackend) watch(root watchRoot, prune pruneFunc) error {
 	return nil
 }
 
-func (f *fakeBackend) extend(root watchRoot, prune pruneFunc, _ []string) error {
+func (f *fakeBackend) extend(root watchRoot, prune pruneFunc, _ []watchRegion) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.closedFlag {

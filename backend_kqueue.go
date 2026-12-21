@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -233,16 +234,41 @@ func (b *kqueueBackend) watch(root watchRoot, prune pruneFunc) error {
 		b.mu.Unlock()
 		return ErrClosed
 	}
+	err := b.syncRootLocked(root, prune, &bt)
+	b.wakeLoopLocked()
+	b.mu.Unlock()
+	b.deliver(&bt)
+	return err
+}
+
+func (b *kqueueBackend) syncRootLocked(root watchRoot, prune pruneFunc, bt *batch) error {
 	b.gen++
-	err := b.walkLocked(root.path, kqueueWalk{prune: prune, bt: &bt, onFile: b.ignorePath, onDir: b.ignorePath})
-	b.flushChangesLocked(&bt)
+	err := b.walkLocked(root.path, kqueueWalk{prune: prune, bt: bt, onFile: b.ignorePath, onDir: b.ignorePath})
+	b.flushChangesLocked(bt)
 	if err != nil {
 		if _, existed := b.roots[root.path]; !existed {
 			b.releaseRootLocked(root.path)
 		}
-	} else {
+		return err
+	}
+	b.roots[root.path] = rootEntry{prune: prune, subtree: root.subtree}
+	b.sweepLocked(root.path)
+	return nil
+}
+
+func (b *kqueueBackend) extend(root watchRoot, prune pruneFunc, regions []watchRegion) error {
+	var bt batch
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return ErrClosed
+	}
+	var err error
+	if b.listsAllLocked(root.path, regions) {
 		b.roots[root.path] = rootEntry{prune: prune, subtree: root.subtree}
-		b.sweepLocked(root.path)
+		err = b.extendLocked(regions, kqueueWalk{prune: prune, bt: &bt, onFile: b.ignorePath, onDir: b.ignorePath})
+	} else {
+		err = b.syncRootLocked(root, prune, &bt)
 	}
 	b.wakeLoopLocked()
 	b.mu.Unlock()
@@ -250,8 +276,41 @@ func (b *kqueueBackend) watch(root watchRoot, prune pruneFunc) error {
 	return err
 }
 
-func (b *kqueueBackend) extend(root watchRoot, prune pruneFunc, _ []string) error {
-	return b.watch(root, prune)
+func (b *kqueueBackend) listsAllLocked(root string, regions []watchRegion) bool {
+	if _, ok := b.roots[root]; !ok {
+		return false
+	}
+	return !slices.ContainsFunc(regions, func(region watchRegion) bool {
+		if node, ok := b.byPath[region.dir()]; ok && node.listed {
+			return false
+		}
+		return region.kind != regionTree || !b.absentLocked(region.path)
+	})
+}
+
+func (b *kqueueBackend) absentLocked(path string) bool {
+	parent, ok := b.byPath[filepath.Dir(path)]
+	if !ok || !parent.listed {
+		return false
+	}
+	entry, ok := parent.entries[filepath.Base(path)]
+	return !ok || entry.gone || !entry.isDir
+}
+
+func (b *kqueueBackend) extendLocked(regions []watchRegion, kw kqueueWalk) error {
+	defer b.flushChangesLocked(kw.bt)
+	for _, region := range regions {
+		if region.kind != regionTree {
+			continue
+		}
+		if _, ok := b.byPath[region.path]; !ok {
+			continue
+		}
+		if err := b.walkLocked(region.path, kw); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (b *kqueueBackend) unwatch(root string) {

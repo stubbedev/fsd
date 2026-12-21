@@ -405,3 +405,70 @@ func TestALiteralPathCreatedAsADirectoryReportsItsChildren(t *testing.T) {
 	}
 	waitForEvent(t, w, testEventTimeout, func(ev Event) bool { return ev.Kind == Modify && samePath(ev.Path, child) })
 }
+
+func allocsToAddAmongLiteralFiles(t *testing.T, watched int, pattern func(file string) string) float64 {
+	t.Helper()
+	const added = 20
+	dir := t.TempDir()
+	writeFiles(t, dir, watched+added+1)
+	w, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	file := func(i int) string { return filepath.Join(dir, strconv.Itoa(i)) }
+	for i := range watched {
+		if err := w.Add(Literal(file(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	next := watched
+	return testing.AllocsPerRun(added, func() {
+		if err := w.Add(pattern(file(next))); err != nil {
+			t.Fatal(err)
+		}
+		next++
+	})
+}
+
+func TestAddingNextToManyLiteralFilesDoesNotRevisitThem(t *testing.T) {
+	for name, pattern := range map[string]func(file string) string{
+		"literal file":              Literal,
+		"missing path below a file": func(file string) string { return Literal(filepath.Join(file, "default.nix")) },
+		"children of a file":        func(file string) string { return Literal(file) + "/*" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			few := allocsToAddAmongLiteralFiles(t, 4, pattern)
+			many := allocsToAddAmongLiteralFiles(t, 2000, pattern)
+			if many > few*2 {
+				t.Fatalf("adding next to 2000 literal files takes %.0f allocations, next to 4 it takes %.0f", many, few)
+			}
+		})
+	}
+}
+
+func TestAMissingPathAddedToAWatchedDirectoryIsSeenWhenCreated(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, 1)
+	w, err := New(WithPaths(Literal(filepath.Join(dir, "0"))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	target := filepath.Join(dir, "a", "b", "c.nix")
+	if err := w.Add(Literal(target)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(target), testDirPerm); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("1"), testFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	waitForEvent(t, w, testEventTimeout, func(ev Event) bool { return ev.Kind == Create && samePath(ev.Path, target) })
+	drainEvents(w, testSettleTime)
+	if err := os.WriteFile(target, []byte("22"), testFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	waitForEvent(t, w, testEventTimeout, func(ev Event) bool { return ev.Kind == Modify && samePath(ev.Path, target) })
+}

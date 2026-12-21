@@ -174,7 +174,7 @@ type rootPlan struct {
 
 type planChange struct {
 	watch   map[string]*watchRoot
-	extend  map[string][]string
+	extend  map[string][]watchRegion
 	dropped map[string]watchRoot
 	before  map[string]watchRoot
 }
@@ -186,7 +186,7 @@ func newRootPlan(nest bool) *rootPlan {
 func (p *rootPlan) add(specs []*watchSpec) *planChange {
 	change := &planChange{
 		watch:   make(map[string]*watchRoot),
-		extend:  make(map[string][]string),
+		extend:  make(map[string][]watchRegion),
 		dropped: make(map[string]watchRoot),
 		before:  make(map[string]watchRoot),
 	}
@@ -207,7 +207,7 @@ func (p *rootPlan) add(specs []*watchSpec) *planChange {
 		atRoot := samePath(owner.path, region)
 		if owner.subtree || (atRoot && !subtree) {
 			if _, rewatched := change.watch[ownerKey]; !rewatched {
-				change.extend[ownerKey] = append(change.extend[ownerKey], region)
+				change.extend[ownerKey] = append(change.extend[ownerKey], spec.region())
 			}
 			continue
 		}

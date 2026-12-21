@@ -239,7 +239,7 @@ func (b *inotifyBackend) watch(root watchRoot, prune pruneFunc) error {
 	return err
 }
 
-func (b *inotifyBackend) extend(root watchRoot, prune pruneFunc, regions []string) error {
+func (b *inotifyBackend) extend(root watchRoot, prune pruneFunc, regions []watchRegion) error {
 	var bt batch
 	b.mu.Lock()
 	if b.closed {
@@ -265,10 +265,19 @@ func (b *inotifyBackend) extend(root watchRoot, prune pruneFunc, regions []strin
 	return err
 }
 
-func (b *inotifyBackend) extendLocked(root, region string, entry rootEntry, bt *batch) error {
-	if _, watched := b.pathToWd[region]; !watched && region != root {
+func (b *inotifyBackend) extendLocked(root string, region watchRegion, entry rootEntry, bt *batch) error {
+	if region.kind == regionFile {
+		if parent, watched := b.pathToWd[region.dir()]; watched {
+			if parent.mask&unix.IN_MODIFY != 0 {
+				return nil
+			}
+			return ignoreGone(b.addFileWatchLocked(region.path))
+		}
+		region = watchRegion{path: region.dir(), kind: regionDir}
+	}
+	if _, watched := b.pathToWd[region.path]; !watched && region.path != root {
 		var chain []string
-		for dir := filepath.Dir(region); dir != root; dir = filepath.Dir(dir) {
+		for dir := filepath.Dir(region.path); dir != root; dir = filepath.Dir(dir) {
 			if _, ok := b.pathToWd[dir]; ok {
 				break
 			}
@@ -280,10 +289,10 @@ func (b *inotifyBackend) extendLocked(root, region string, entry rootEntry, bt *
 			}
 		}
 	}
-	if !entry.subtree {
-		return ignoreGone(b.addWatchLocked(region))
+	if region.kind == regionDir {
+		return ignoreGone(b.ensureWatchLocked(region.path))
 	}
-	return ignoreGone(b.walkLocked(region, treeWalk{prune: entry.prune, bt: bt, onFile: b.ignoreFile, onDir: b.ignoreDir}))
+	return ignoreGone(b.walkLocked(region.path, treeWalk{prune: entry.prune, bt: bt, onFile: b.ignoreFile, onDir: b.ignoreDir}))
 }
 
 func ignoreGone(err error) error {
@@ -340,11 +349,22 @@ func (b *inotifyBackend) joinViewLocked(dir string, name []byte) string {
 	return unsafe.String(unsafe.SliceData(b.pathBuf), len(b.pathBuf)) //nolint:gosec // the view is only read before pathBuf is next written
 }
 
-func (b *inotifyBackend) addWatchLocked(dir string) error {
-	mask := uint32(inotifyDirMask)
+func (b *inotifyBackend) dirMask(dir string) uint32 {
 	if b.hints.modifiesChildren(dir) {
-		mask |= unix.IN_MODIFY
+		return inotifyDirMask | unix.IN_MODIFY
 	}
+	return inotifyDirMask
+}
+
+func (b *inotifyBackend) ensureWatchLocked(dir string) error {
+	if w, ok := b.pathToWd[dir]; ok && !w.file && w.mask == b.dirMask(dir) {
+		return nil
+	}
+	return b.addWatchLocked(dir)
+}
+
+func (b *inotifyBackend) addWatchLocked(dir string) error {
+	mask := b.dirMask(dir)
 	if w, exists := b.pathToWd[dir]; !exists || w.file || w.mask != mask {
 		w = inotifyWatch{}
 		wd, err := unix.InotifyAddWatch(b.fd, dir, mask)

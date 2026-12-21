@@ -342,7 +342,7 @@ func (b *fseventsBackend) watch(root watchRoot, prune pruneFunc) error {
 	return nil
 }
 
-func (b *fseventsBackend) extend(root watchRoot, prune pruneFunc, _ []string) error {
+func (b *fseventsBackend) extend(root watchRoot, prune pruneFunc, _ []watchRegion) error {
 	return b.watch(root, prune)
 }
 
