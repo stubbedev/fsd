@@ -25,7 +25,7 @@ func WithBaseDir(dir string) Option {
 	return func(c *config) error {
 		abs, err := filepath.Abs(dir)
 		if err != nil {
-			return fmt.Errorf("resolve base directory %q: %w", dir, err)
+			return fmt.Errorf(errResolveBaseMsg, dir, err)
 		}
 		c.base = abs
 		return nil
@@ -59,6 +59,7 @@ const (
 	errNilFilterMsg     = "fsd: WithFilter requires a non-nil function"
 	errNegativeDebounce = "fsd: debounce duration must not be negative"
 	errBufferSizeMsg    = "fsd: buffer size must be positive"
+	errResolveBaseMsg   = "resolve base directory %q: %w"
 )
 
 func WithKinds(kinds ...EventKind) Option {

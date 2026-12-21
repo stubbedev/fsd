@@ -17,6 +17,10 @@ const (
 	errClosedDelMsg   = "remove %d pattern(s): %w"
 	errStatBaseMsg    = "stat base directory %q: %w"
 	errNotDirBase     = "base directory %q is not a directory"
+	errGetwdMsg       = "get working directory: %w"
+	errAddPatternMsg  = "add watch pattern %q: %w"
+	errWatchRootMsg   = "watch %q: %w"
+	errRestoreRootMsg = "restore watch %q: %w"
 	errScanInitialMsg = "scan initial path %q: %w"
 )
 
@@ -58,7 +62,7 @@ func New(opts ...Option) (*Watcher, error) {
 func newWatcher(openBackend func() (backend, error), opts ...Option) (*Watcher, error) {
 	cwd, err := os.Getwd()
 	if err != nil {
-		return nil, fmt.Errorf("get working directory: %w", err)
+		return nil, fmt.Errorf(errGetwdMsg, err)
 	}
 	cfg := config{base: cwd, buffer: defaultBufferSize}
 	for _, opt := range opts {
@@ -140,7 +144,7 @@ func (w *Watcher) Add(patterns ...string) error {
 		}
 		specs, err := compileWatchPattern(raw, w.baseSlash)
 		if err != nil {
-			return fmt.Errorf("add watch pattern %q: %w", raw, err)
+			return fmt.Errorf(errAddPatternMsg, raw, err)
 		}
 		seen[raw] = true
 		added = append(added, &specGroup{raw: raw, specs: specs})
@@ -235,7 +239,7 @@ func (w *Watcher) updatePatterns(oldGroups, newGroups []*specGroup) error {
 	for i, root := range newRoots {
 		if err := w.be.watch(root, pruneNew); err != nil {
 			w.restoreRoots(oldRoots, newRoots[:i], w.buildPrune(oldGroups))
-			return fmt.Errorf("watch %q: %w", root, err)
+			return fmt.Errorf(errWatchRootMsg, root, err)
 		}
 	}
 	for _, root := range oldRoots {
@@ -254,7 +258,7 @@ func (w *Watcher) restoreRoots(oldRoots, touched []string, pruneOld pruneFunc) {
 			continue
 		}
 		if err := w.be.watch(root, pruneOld); err != nil {
-			w.reportError(fmt.Errorf("restore watch %q: %w", root, err))
+			w.reportError(fmt.Errorf(errRestoreRootMsg, root, err))
 		}
 	}
 }

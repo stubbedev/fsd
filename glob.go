@@ -41,13 +41,18 @@ const (
 	errPatternTooDeep      = "fsd: glob pattern has too many segments"
 	maxBraceExpansions     = 1024
 	maxPatternSegments     = 128
-	setWords               = maxPatternSegments / 64
+	stateWordBits          = 64
+	stateWordShift         = 6
+	stateWordMask          = stateWordBits - 1
+	setWords               = maxPatternSegments / stateWordBits
+	classRangeSpan         = 2
+	errCompilePattern      = "compile pattern %q: %w"
 )
 
 type stateSet [setWords]uint64
 
-func (s *stateSet) set(i int)     { s[i>>6] |= 1 << (uint(i) & 63) }
-func (s stateSet) has(i int) bool { return s[i>>6]&(1<<(uint(i)&63)) != 0 }
+func (s *stateSet) set(i int)     { s[i>>stateWordShift] |= 1 << (uint(i) & stateWordMask) }
+func (s stateSet) has(i int) bool { return s[i>>stateWordShift]&(1<<(uint(i)&stateWordMask)) != 0 }
 func (s *stateSet) or(other stateSet) {
 	for i := range s {
 		s[i] |= other[i]
@@ -59,11 +64,11 @@ func (s stateSet) anyBelow(n int) bool {
 		return false
 	}
 	for w, word := range s {
-		avail := n - w*64
+		avail := n - w*stateWordBits
 		if avail <= 0 {
 			return false
 		}
-		if avail >= 64 {
+		if avail >= stateWordBits {
 			if word != 0 {
 				return true
 			}
@@ -172,9 +177,13 @@ type segToken struct {
 	class segClass
 }
 
+type runeRange struct {
+	lo, hi rune
+}
+
 type segClass struct {
 	neg    bool
-	ranges [][2]rune
+	ranges []runeRange
 }
 
 type segmentMatcher struct {
@@ -206,8 +215,8 @@ func parseClass(runes []rune, start int) (segClass, int, error) {
 		}
 		lo := foldRune(r)
 		hi := lo
-		if i+2 < len(runes) && runes[i+1] == globRangeChar && runes[i+2] != globCloseChar {
-			i += 2
+		if i+classRangeSpan < len(runes) && runes[i+1] == globRangeChar && runes[i+classRangeSpan] != globCloseChar {
+			i += classRangeSpan
 			r2 := runes[i]
 			if r2 == globEscapeChar {
 				if i+1 >= len(runes) {
@@ -218,7 +227,7 @@ func parseClass(runes []rune, start int) (segClass, int, error) {
 			}
 			hi = foldRune(r2)
 		}
-		class.ranges = append(class.ranges, [2]rune{lo, hi})
+		class.ranges = append(class.ranges, runeRange{lo: lo, hi: hi})
 		i++
 	}
 	return class, i, errors.New(errUnterminatedClass)
@@ -227,7 +236,7 @@ func parseClass(runes []rune, start int) (segClass, int, error) {
 func (c segClass) contains(r rune) bool {
 	found := false
 	for _, rng := range c.ranges {
-		if r >= rng[0] && r <= rng[1] {
+		if r >= rng.lo && r <= rng.hi {
 			found = true
 			break
 		}
@@ -298,7 +307,7 @@ func compileMatcher(patterns []string) (*pathMatcher, error) {
 	for _, pattern := range patterns {
 		segs, err := compileGlobSegments(pattern)
 		if err != nil {
-			return nil, fmt.Errorf("compile pattern %q: %w", pattern, err)
+			return nil, fmt.Errorf(errCompilePattern, pattern, err)
 		}
 		universalFrom := len(segs)
 		for i := range slices.Backward(segs) {
@@ -314,7 +323,7 @@ func compileMatcher(patterns []string) (*pathMatcher, error) {
 			universalFrom: universalFrom,
 			universal:     universal,
 			single:        len(segs) == 1 && !segs[0].doubleStar,
-			words:         (len(segs) + 1 + 63) / 64,
+			words:         (len(segs) + stateWordBits) / stateWordBits,
 		})
 	}
 	return m, nil
@@ -371,7 +380,7 @@ func (p globPattern) step(cur stateSet, name string) stateSet {
 		for word != 0 {
 			tz := bits.TrailingZeros64(word)
 			word &= word - 1
-			i := w*64 + tz
+			i := w*stateWordBits + tz
 			if i >= len(p.segs) {
 				continue
 			}

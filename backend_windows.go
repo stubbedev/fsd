@@ -26,6 +26,8 @@ const (
 	winNotifyExtended    = 2
 	winNoNextEntry       = 0
 	winUTF16UnitSize     = 2
+	winUTF16PairSize     = 2 * winUTF16UnitSize
+	winBufCount          = 2
 	winExtNextOffset     = 0
 	winExtActionOffset   = 4
 	winExtAttrsOffset    = 56
@@ -48,7 +50,7 @@ type winRoot struct {
 	handle    windows.Handle
 	prune     pruneFunc
 	ov        windows.Overlapped
-	bufs      [2][]byte
+	bufs      [winBufCount][]byte
 	active    int
 	cancelled bool
 }
@@ -134,7 +136,7 @@ func (b *windowsBackend) watch(root string, prune pruneFunc) error {
 		path:   root,
 		handle: handle,
 		prune:  prune,
-		bufs:   [2][]byte{make([]byte, winReadBufSize), make([]byte, winReadBufSize)},
+		bufs:   [winBufCount][]byte{make([]byte, winReadBufSize), make([]byte, winReadBufSize)},
 	}
 	if err := r.read(); err != nil {
 		_ = windows.CloseHandle(handle)
@@ -291,7 +293,7 @@ func appendUTF16Path(dst []byte, root string, name []byte) []byte {
 	}
 	for i := 0; i+1 < len(name); i += winUTF16UnitSize {
 		r := rune(binary.LittleEndian.Uint16(name[i:]))
-		if utf16.IsSurrogate(r) && i+3 < len(name) {
+		if utf16.IsSurrogate(r) && i+winUTF16PairSize <= len(name) {
 			r = utf16.DecodeRune(r, rune(binary.LittleEndian.Uint16(name[i+winUTF16UnitSize:])))
 			i += winUTF16UnitSize
 		}

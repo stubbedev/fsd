@@ -20,6 +20,7 @@ const (
 	kqueueMaxPending   = 256
 	kqueueReadDirChunk = 256
 	kqueueWakeByte     = byte(0)
+	pipeEnds           = 2
 	kqueueNodeMask     = unix.NOTE_WRITE | unix.NOTE_EXTEND | unix.NOTE_DELETE | unix.NOTE_RENAME | unix.NOTE_REVOKE
 	kqueueGoneMask     = unix.NOTE_DELETE | unix.NOTE_RENAME | unix.NOTE_REVOKE
 	kqueueWriteMask    = unix.NOTE_WRITE | unix.NOTE_EXTEND
@@ -81,7 +82,7 @@ func newBackend() (backend, error) {
 	if err != nil {
 		return nil, fmt.Errorf(errKqueueCreate, err)
 	}
-	var pipe [2]int
+	var pipe [pipeEnds]int
 	if err := unix.Pipe(pipe[:]); err != nil {
 		_ = unix.Close(kq)
 		return nil, fmt.Errorf(errKqueuePipe, err)

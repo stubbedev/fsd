@@ -3,23 +3,21 @@
 package fsd
 
 import (
-	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
-const isWindows = true
+const (
+	isWindows       = true
+	asciiCaseOffset = asciiLowerA - asciiUpperA
+)
 
 func foldRune(r rune) rune {
-	if r < utf8.RuneSelf {
-		if r >= 'A' && r <= 'Z' {
-			return r + ('a' - 'A')
-		}
-		return r
+	if r >= utf8.RuneSelf {
+		return unicode.ToLower(r)
 	}
-	lower := strings.ToLower(string(r))
-	if lower == "" {
-		return r
+	if r >= asciiUpperA && r <= asciiUpperZ {
+		return r + asciiCaseOffset
 	}
-	decoded, _ := utf8.DecodeRuneInString(lower)
-	return decoded
+	return r
 }
