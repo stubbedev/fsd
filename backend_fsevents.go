@@ -77,6 +77,7 @@ type fseventsShared struct {
 	n     uintptr
 	paths unsafe.Pointer
 	flags unsafe.Pointer
+	ids   unsafe.Pointer
 	wake  byte //nolint:unused // the byte fsd_callback writes to the pipe
 }
 
@@ -98,6 +99,7 @@ type fseventsLib struct {
 	streamInvalidate uintptr
 	streamRelease    uintptr
 	streamLatestID   uintptr
+	currentEventID   uintptr
 	queueCreate      uintptr
 	objectRelease    uintptr
 	syncF            uintptr
@@ -133,6 +135,7 @@ var loadFSEvents = sync.OnceValues(func() (*fseventsLib, error) {
 		{coreServices, "FSEventStreamInvalidate", &lib.streamInvalidate},
 		{coreServices, "FSEventStreamRelease", &lib.streamRelease},
 		{coreServices, "FSEventStreamGetLatestEventId", &lib.streamLatestID},
+		{coreServices, "FSEventsGetCurrentEventId", &lib.currentEventID},
 		{rtldDefault, "dispatch_queue_create", &lib.queueCreate},
 		{rtldDefault, "dispatch_release", &lib.objectRelease},
 		{rtldDefault, "dispatch_sync_f", &lib.syncF},
@@ -175,6 +178,13 @@ type fseventsRoot struct {
 	path     string
 	resolved string
 	prune    pruneFunc
+	startID  uint64
+}
+
+type fseventsRecord struct {
+	path  string
+	flags uint32
+	id    uint64
 }
 
 type fseventsStream struct {
@@ -201,6 +211,7 @@ type fseventsBackend struct {
 	closed bool
 
 	loopBatch batch
+	records   []fseventsRecord
 	dirStack  []string
 }
 
@@ -265,9 +276,26 @@ func (b *fseventsBackend) loop() {
 			}
 			return
 		}
-		b.process()
+		b.copyBatch()
 		_, _, _ = libcCall(b.lib.semSignal, b.shared.sem, 0, 0, 0, 0, 0)
+		b.process()
 	}
+}
+
+func (b *fseventsBackend) copyBatch() {
+	n := int(b.shared.n)
+	paths := unsafe.Slice((**byte)(b.shared.paths), n)
+	flags := unsafe.Slice((*uint32)(b.shared.flags), n)
+	ids := unsafe.Slice((*uint64)(b.shared.ids), n)
+	records := b.records[:0]
+	for i, p := range paths {
+		f := flags[i]
+		if f&(fseventsDroppedMask|fseventsItemMask) == 0 {
+			continue
+		}
+		records = append(records, fseventsRecord{path: unix.BytePtrToString(p), flags: f, id: ids[i]})
+	}
+	b.records = records
 }
 
 func (b *fseventsBackend) watch(root string, prune pruneFunc) error {
@@ -287,7 +315,8 @@ func (b *fseventsBackend) watch(root string, prune pruneFunc) error {
 	if err != nil {
 		return fmt.Errorf(errFSEventsResolve, root, err)
 	}
-	roots := append(slices.Clone(old), fseventsRoot{path: root, resolved: resolved, prune: prune})
+	startID, _, _ := libcCall(b.lib.currentEventID, 0, 0, 0, 0, 0, 0)
+	roots := append(slices.Clone(old), fseventsRoot{path: root, resolved: resolved, prune: prune, startID: uint64(startID)})
 	if err := b.restartLocked(roots); err != nil {
 		return errors.Join(err, b.restartLocked(old))
 	}
@@ -371,37 +400,33 @@ func (b *fseventsBackend) restartLocked(roots []fseventsRoot) error {
 func (b *fseventsBackend) process() {
 	bt := &b.loopBatch
 	roots := *b.snapshot.Load()
-	n := int(b.shared.n)
-	paths := unsafe.Slice((**byte)(b.shared.paths), n)
-	flags := unsafe.Slice((*uint32)(b.shared.flags), n)
-	for i, p := range paths {
-		f := flags[i]
-		if f&fseventsDroppedMask != 0 {
+	for _, rec := range b.records {
+		if rec.flags&fseventsDroppedMask != 0 {
 			bt.fail(ErrOverflow)
 			continue
 		}
-		if f&fseventsItemMask == 0 {
+		path, root, ok := translate(roots, rec.path)
+		if !ok || rec.id <= root.startID {
 			continue
 		}
-		path, prune, ok := translate(roots, unix.BytePtrToString(p))
-		if !ok {
-			continue
-		}
-		b.classify(path, f, prune, bt)
+		b.classify(path, rec.flags, root.prune, bt)
 	}
+	clear(b.records)
+	b.records = b.records[:0]
 	b.deliver(bt)
 }
 
-func translate(roots []fseventsRoot, reported string) (string, pruneFunc, bool) {
-	for _, r := range roots {
+func translate(roots []fseventsRoot, reported string) (string, *fseventsRoot, bool) {
+	for i := range roots {
+		r := &roots[i]
 		rel, ok := relUnder(r.resolved, reported, pathSep)
 		if !ok {
 			continue
 		}
 		if rel == "" {
-			return r.path, r.prune, true
+			return r.path, r, true
 		}
-		return r.path + string(pathSep) + rel, r.prune, true
+		return r.path + string(pathSep) + rel, r, true
 	}
 	return "", nil, false
 }

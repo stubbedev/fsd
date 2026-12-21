@@ -45,6 +45,7 @@ TEXT fsd_callback<>(SB), NOSPLIT|NOFRAME, $0-0
 	MOVQ	DX, fseventsShared_n(BX)
 	MOVQ	CX, fseventsShared_paths(BX)
 	MOVQ	R8, fseventsShared_flags(BX)
+	MOVQ	R9, fseventsShared_ids(BX)
 	MOVQ	fseventsShared_fd(BX), DI
 	LEAQ	fseventsShared_wake(BX), SI
 	MOVQ	$1, DX

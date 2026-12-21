@@ -44,6 +44,7 @@ TEXT fsd_callback<>(SB), NOSPLIT|NOFRAME, $0-0
 	MOVD	R2, fseventsShared_n(R19)
 	MOVD	R3, fseventsShared_paths(R19)
 	MOVD	R4, fseventsShared_flags(R19)
+	MOVD	R5, fseventsShared_ids(R19)
 	MOVD	fseventsShared_fd(R19), R0
 	ADD	$fseventsShared_wake, R19, R1
 	MOVD	$1, R2
