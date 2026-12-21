@@ -153,6 +153,10 @@ func TestBackendLiteralFileAndMissingPath(t *testing.T) {
 	if err := os.WriteFile(file, []byte("b"), testFilePerm); err != nil {
 		t.Fatal(err)
 	}
+	changed := time.Now().Add(time.Hour)
+	if err := os.Chtimes(file, changed, changed); err != nil {
+		t.Fatal(err)
+	}
 	waitForEvent(t, w, testEventTimeout, func(ev Event) bool {
 		return ev.Kind == Modify && ev.Path == file
 	})
