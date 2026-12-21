@@ -8,170 +8,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 	"unicode/utf8"
 )
-
-const (
-	eventCreateName = "create"
-	eventModifyName = "modify"
-	eventDeleteName = "delete"
-	eventUnknown    = "unknown"
-)
-
-type EventKind uint8
-
-const (
-	Create EventKind = iota + 1
-	Modify
-	Delete
-)
-
-func (k EventKind) String() string {
-	switch k {
-	case Create:
-		return eventCreateName
-	case Modify:
-		return eventModifyName
-	case Delete:
-		return eventDeleteName
-	default:
-		return eventUnknown
-	}
-}
-
-type Event struct {
-	Kind  EventKind
-	Path  string
-	IsDir bool
-	Time  time.Time
-}
-
-const (
-	errClosedMsg   = "fsd: watcher is closed"
-	errOverflowMsg = "fsd: kernel event queue overflowed"
-)
-
-var (
-	ErrClosed   = errors.New(errClosedMsg)
-	ErrOverflow = errors.New(errOverflowMsg)
-)
-
-type Option func(*config) error
-
-type config struct {
-	base     string
-	paths    []string
-	include  []string
-	exclude  []string
-	kinds    map[EventKind]bool
-	filter   func(Event) bool
-	debounce time.Duration
-	initial  bool
-	buffer   int
-}
-
-func WithBaseDir(dir string) Option {
-	return func(c *config) error {
-		abs, err := filepath.Abs(dir)
-		if err != nil {
-			return fmt.Errorf("resolve base directory %q: %w", dir, err)
-		}
-		c.base = abs
-		return nil
-	}
-}
-
-func WithPaths(patterns ...string) Option {
-	return func(c *config) error {
-		c.paths = append(c.paths, patterns...)
-		return nil
-	}
-}
-
-func WithInclude(patterns ...string) Option {
-	return func(c *config) error {
-		c.include = append(c.include, patterns...)
-		return nil
-	}
-}
-
-func WithExclude(patterns ...string) Option {
-	return func(c *config) error {
-		c.exclude = append(c.exclude, patterns...)
-		return nil
-	}
-}
-
-const (
-	errNoKindsMsg       = "fsd: WithKinds requires at least one kind"
-	errUnknownKindMsg   = "fsd: unknown event kind"
-	errNilFilterMsg     = "fsd: WithFilter requires a non-nil function"
-	errNegativeDebounce = "fsd: debounce duration must not be negative"
-	errBufferSizeMsg    = "fsd: buffer size must be positive"
-)
-
-func WithKinds(kinds ...EventKind) Option {
-	return func(c *config) error {
-		if len(kinds) == 0 {
-			return errors.New(errNoKindsMsg)
-		}
-		if c.kinds == nil {
-			c.kinds = make(map[EventKind]bool, len(kinds))
-		}
-		for _, k := range kinds {
-			if k < Create || k > Delete {
-				return errors.New(errUnknownKindMsg)
-			}
-			c.kinds[k] = true
-		}
-		return nil
-	}
-}
-
-func WithFilter(fn func(Event) bool) Option {
-	return func(c *config) error {
-		if fn == nil {
-			return errors.New(errNilFilterMsg)
-		}
-		prev := c.filter
-		if prev == nil {
-			c.filter = fn
-		} else {
-			c.filter = func(ev Event) bool { return prev(ev) && fn(ev) }
-		}
-		return nil
-	}
-}
-
-func WithDebounce(d time.Duration) Option {
-	return func(c *config) error {
-		if d < 0 {
-			return errors.New(errNegativeDebounce)
-		}
-		c.debounce = d
-		return nil
-	}
-}
-
-func WithInitialEvents() Option {
-	return func(c *config) error {
-		c.initial = true
-		return nil
-	}
-}
-
-const defaultBufferSize = 1024
-
-func WithBuffer(n int) Option {
-	return func(c *config) error {
-		if n <= 0 {
-			return errors.New(errBufferSizeMsg)
-		}
-		c.buffer = n
-		return nil
-	}
-}
 
 const (
 	slashSep       = "/"
@@ -211,8 +49,9 @@ type stateSet [setWords]uint64
 func (s *stateSet) set(i int)     { s[i>>6] |= 1 << (uint(i) & 63) }
 func (s stateSet) has(i int) bool { return s[i>>6]&(1<<(uint(i)&63)) != 0 }
 func (s *stateSet) or(other stateSet) {
-	s[0] |= other[0]
-	s[1] |= other[1]
+	for i := range s {
+		s[i] |= other[i]
+	}
 }
 
 func (s stateSet) anyBelow(n int) bool {
@@ -252,8 +91,6 @@ type pathMatcher struct {
 
 type patSeg struct {
 	doubleStar bool
-	literal    bool
-	lit        string
 	sm         *segmentMatcher
 }
 
@@ -498,7 +335,7 @@ func compileGlobSegments(pattern string) ([]patSeg, error) {
 		if err != nil {
 			return nil, err
 		}
-		segs = append(segs, patSeg{literal: sm.literal, lit: sm.lit, sm: sm})
+		segs = append(segs, patSeg{sm: sm})
 	}
 	return segs, nil
 }
@@ -506,12 +343,6 @@ func compileGlobSegments(pattern string) ([]patSeg, error) {
 func (s patSeg) match(name string) bool {
 	if s.doubleStar {
 		return true
-	}
-	if s.literal {
-		if isWindows {
-			return strings.EqualFold(s.lit, name)
-		}
-		return s.lit == name
 	}
 	return s.sm.match(name)
 }
