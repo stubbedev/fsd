@@ -175,8 +175,8 @@ the BSDs are never watched.
   changes made just before a root was added; for a few seconds after a root
   is added, one `lstat` drops a creation of a path born before the root and a
   modification or rename of a path last changed before it.
-- BSD: kqueue requires an open descriptor per watched directory and regular
-  file. Directory changes are detected by comparing directory listings.
+- BSD: kqueue requires an open descriptor per watched directory, and one per
+  regular file whose writes a pattern asks for. Directory changes are detected by comparing directory listings.
   Registrations are batched into one `kevent` call where the OS supports
   `EV_RECEIPT`.
 - Windows: one `ReadDirectoryChangesExW` handle per watch root, recursive only
@@ -190,11 +190,16 @@ the BSDs are never watched.
 - The polling fallback scans once per second. Build with `-tags fsd_poll` to
   use it on any platform, for example on network filesystems where kernel
   notifications do not fire.
+- When the directory a pattern is rooted at is deleted or moved away, the
+  nearest directory that still exists is watched until it returns. What it
+  holds by then is reported as created.
 - On every platform, removing a watch pattern drops the kernel watches that no
   remaining pattern needs.
 - Symbolic links to directories are not followed while walking a tree. A
   pattern whose directory is reached through a symlink, such as one under
-  `/tmp` on macOS, gets a watch root of its own at that path.
+  `/tmp` on macOS, or through a Windows 8.3 short name, gets a watch root of
+  its own at that path. A directory watched under several paths reports each
+  change under all of them.
 
 ## Development
 

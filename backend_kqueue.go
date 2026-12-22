@@ -43,9 +43,10 @@ var (
 )
 
 type kqueueEntry struct {
-	isDir bool
-	gone  bool
-	seen  uint64
+	isDir   bool
+	regular bool
+	gone    bool
+	seen    uint64
 }
 
 type kqueueNode struct {
@@ -77,6 +78,7 @@ type kqueueBackend struct {
 	closeOnce sync.Once
 	wg        sync.WaitGroup
 
+	hints      kernelHints
 	mu         sync.Mutex
 	nodes      map[int]*kqueueNode
 	byPath     map[string]*kqueueNode
@@ -126,6 +128,7 @@ func newBackend(hints kernelHints) (backend, error) {
 	}
 	b := &kqueueBackend{
 		sink:       newSink(),
+		hints:      hints,
 		kq:         kq,
 		wakeR:      pipe[0],
 		wakeW:      pipe[1],
@@ -393,14 +396,21 @@ func (b *kqueueBackend) absentLocked(path string) bool {
 func (b *kqueueBackend) extendLocked(regions []watchRegion, kw kqueueWalk) error {
 	defer b.flushChangesLocked(kw.bt)
 	for _, region := range regions {
-		if region.kind != regionTree {
+		dir, ok := b.byPath[region.dir()]
+		if !ok || dir.entries == nil {
 			continue
 		}
-		if node, ok := b.byPath[region.path]; !ok || node.entries == nil {
-			continue
-		}
-		if err := b.walkLocked(region.path, kw); err != nil {
-			return err
+		switch region.kind {
+		case regionFile:
+			if entry := dir.entries[filepath.Base(region.path)]; entry.regular && !entry.gone {
+				b.watchFileLocked(region.path, kw.bt)
+			}
+		case regionDir:
+			b.watchFilesLocked(dir, kw.bt)
+		case regionTree:
+			if err := b.walkLocked(region.path, kw); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -442,6 +452,23 @@ func (b *kqueueBackend) addNodeLocked(path string, isDir bool, bt *batch) (*kque
 		b.flushChangesLocked(bt)
 	}
 	return node, nil
+}
+
+func (b *kqueueBackend) watchFileLocked(path string, bt *batch) {
+	if !b.hints.accepts(Modify, path) {
+		return
+	}
+	if _, err := b.addNodeLocked(path, false, bt); err != nil && !errors.Is(err, os.ErrNotExist) {
+		bt.fail(err)
+	}
+}
+
+func (b *kqueueBackend) watchFilesLocked(dir *kqueueNode, bt *batch) {
+	for name, entry := range dir.entries {
+		if entry.regular && !entry.gone {
+			b.watchFileLocked(joinPath(dir.path, name), bt)
+		}
+	}
 }
 
 func (b *kqueueBackend) flushChangesLocked(bt *batch) {
@@ -523,12 +550,10 @@ func (b *kqueueBackend) listDirLocked(dir *kqueueNode, kw kqueueWalk, stack []*k
 	dir.listed = true
 	err := b.readDirLocked(dir.path, func(name string, isDir, regular bool) {
 		path := joinPath(dir.path, name)
-		dir.entries[name] = kqueueEntry{isDir: isDir, seen: b.gen}
+		dir.entries[name] = kqueueEntry{isDir: isDir, regular: regular, seen: b.gen}
 		if !isDir {
 			if regular {
-				if _, err := b.addNodeLocked(path, false, kw.bt); err != nil && !errors.Is(err, os.ErrNotExist) {
-					kw.bt.fail(err)
-				}
+				b.watchFileLocked(path, kw.bt)
 			}
 			kw.onFile(path)
 			return
@@ -564,8 +589,8 @@ func (b *kqueueBackend) remarkDirLocked(dir *kqueueNode, kw kqueueWalk, stack []
 		}
 		path := joinPath(dir.path, name)
 		if !entry.isDir {
-			if node, ok := b.byPath[path]; ok {
-				node.gen = b.gen
+			if entry.regular {
+				b.watchFileLocked(path, kw.bt)
 			}
 			continue
 		}
@@ -650,7 +675,7 @@ func (b *kqueueBackend) rescanLocked(dir *kqueueNode, bt *batch) {
 	created := b.created[:0]
 	err := b.readDirLocked(dir.path, func(name string, isDir, regular bool) {
 		old, existed := dir.entries[name]
-		dir.entries[name] = kqueueEntry{isDir: isDir, seen: b.gen}
+		dir.entries[name] = kqueueEntry{isDir: isDir, regular: regular, seen: b.gen}
 		if existed && old.isDir == isDir && !old.gone {
 			return
 		}
@@ -686,9 +711,7 @@ func (b *kqueueBackend) rescanLocked(dir *kqueueNode, bt *batch) {
 				bt.fail(err)
 			}
 		case c.regular:
-			if _, err := b.addNodeLocked(path, false, bt); err != nil && !errors.Is(err, os.ErrNotExist) {
-				bt.fail(err)
-			}
+			b.watchFileLocked(path, bt)
 		}
 	}
 	clear(created)
@@ -706,9 +729,7 @@ func (b *kqueueBackend) fileEventLocked(node *kqueueNode, fflags uint32, bt *bat
 	b.removeNodeLocked(node)
 	var st unix.Stat_t
 	if err := unix.Stat(path, &st); err == nil && st.Mode&unix.S_IFMT == unix.S_IFREG {
-		if _, err := b.addNodeLocked(path, false, bt); err != nil && !errors.Is(err, os.ErrNotExist) {
-			bt.fail(err)
-		}
+		b.watchFileLocked(path, bt)
 		bt.add(path, Modify, false)
 		return
 	}
