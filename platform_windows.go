@@ -54,28 +54,6 @@ func longPath(path string) (string, error) {
 	return windows.UTF16ToString(long[:n]), nil
 }
 
-func expandBelow(root, path string) string {
-	below, _ := relUnder(root, path, pathSep)
-	if !strings.ContainsRune(below, shortNameMark) {
-		return path
-	}
-	for dir := path; !samePath(dir, root); dir = filepath.Dir(dir) {
-		long, err := longPath(dir)
-		if err != nil {
-			continue
-		}
-		expanded := root
-		names := strings.Split(long, string(pathSep))
-		known, _ := relUnder(root, dir, pathSep)
-		depth := strings.Count(known, string(pathSep)) + 1
-		for _, name := range names[len(names)-depth:] {
-			expanded = joinPath(expanded, name)
-		}
-		return expanded + path[len(dir):]
-	}
-	return path
-}
-
 func foldRune(r rune) rune {
 	if r >= utf8.RuneSelf {
 		return unicode.ToLower(r)

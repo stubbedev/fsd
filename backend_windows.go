@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"unicode/utf16"
@@ -452,4 +454,26 @@ func appendUTF16Path(dst []byte, root string, name []byte) []byte {
 		dst = utf8.AppendRune(dst, r)
 	}
 	return dst
+}
+
+func expandBelow(root, path string) string {
+	below, _ := relUnder(root, path, pathSep)
+	if !strings.ContainsRune(below, shortNameMark) {
+		return path
+	}
+	for dir := path; !samePath(dir, root); dir = filepath.Dir(dir) {
+		long, err := longPath(dir)
+		if err != nil {
+			continue
+		}
+		expanded := root
+		names := strings.Split(long, string(pathSep))
+		known, _ := relUnder(root, dir, pathSep)
+		depth := strings.Count(known, string(pathSep)) + 1
+		for _, name := range names[len(names)-depth:] {
+			expanded = joinPath(expanded, name)
+		}
+		return expanded + path[len(dir):]
+	}
+	return path
 }
