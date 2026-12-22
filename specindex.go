@@ -220,6 +220,21 @@ func (p *rootPlan) add(specs []*watchSpec) *planChange {
 	return change
 }
 
+func (p *rootPlan) drop(root string, specs []*watchSpec) []*watchSpec {
+	lost := string(appendFold(nil, root))
+	if _, ok := p.roots[lost]; !ok {
+		return nil
+	}
+	var owned []*watchSpec
+	for _, spec := range specs {
+		if _, key := p.owner(spec.existing); key == lost {
+			owned = append(owned, spec)
+		}
+	}
+	delete(p.roots, lost)
+	return owned
+}
+
 func (p *rootPlan) owner(region string) (*watchRoot, string) {
 	for dir := region; ; {
 		key := string(appendFold(nil, dir))

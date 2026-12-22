@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
 	"sync"
 	"syscall"
 	"unicode/utf16"
@@ -224,9 +225,18 @@ func (r *winRoot) read() error {
 		winNotifyExtended,
 	)
 	if ok == 0 {
-		return fmt.Errorf(errWinRead, r.path, err)
+		return r.readError(err)
 	}
 	return nil
+}
+
+func (r *winRoot) readError(err error) error {
+	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		if _, statErr := os.Stat(r.path); statErr != nil {
+			return &rootLostError{root: r.path}
+		}
+	}
+	return fmt.Errorf(errWinRead, r.path, err)
 }
 
 func (b *windowsBackend) loop() {
@@ -349,7 +359,7 @@ func (b *windowsBackend) complete(key uintptr, n uint32, ioErr error) {
 		b.releaseLocked(r)
 		b.mu.Unlock()
 		if !r.cancelled {
-			b.reportError(fmt.Errorf(errWinRead, r.path, ioErr))
+			b.reportError(r.readError(ioErr))
 		}
 		return
 	}

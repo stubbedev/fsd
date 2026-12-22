@@ -732,3 +732,129 @@ func TestADirectoryWatchedUnderTwoPathsReportsBoth(t *testing.T) {
 	}
 	expect("linked", link)
 }
+
+func TestAWatchedRootThatIsRemovedAndRecreatedKeepsReporting(t *testing.T) {
+	tests := []struct {
+		name   string
+		remove func(base, outside string) error
+	}{
+		{name: "root", remove: func(base, _ string) error { return os.RemoveAll(filepath.Join(base, "a", "src")) }},
+		{name: "parent of the root", remove: func(base, _ string) error { return os.RemoveAll(filepath.Join(base, "a")) }},
+		{name: "root moved away", remove: func(base, outside string) error {
+			return os.Rename(filepath.Join(base, "a", "src"), filepath.Join(outside, "src"))
+		}},
+	}
+	for _, tc := range tests {
+		for _, pause := range []time.Duration{0, testQuietTime} {
+			t.Run(tc.name+" after "+pause.String(), func(t *testing.T) {
+				base, outside := t.TempDir(), t.TempDir()
+				src := filepath.Join(base, "a", "src")
+				if err := os.MkdirAll(src, testDirPerm); err != nil {
+					t.Fatal(err)
+				}
+				w, err := New(WithPaths(Literal(src) + "/**"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = w.Close() }()
+				for _, name := range []string{"first", "second"} {
+					if err := tc.remove(base, outside); err != nil {
+						if isWindows {
+							t.Skipf("the directory cannot be removed while it is watched: %v", err)
+						}
+						t.Fatal(err)
+					}
+					time.Sleep(pause)
+					if err := os.MkdirAll(filepath.Join(src, "sub"), testDirPerm); err != nil {
+						t.Fatal(err)
+					}
+					file := filepath.Join(src, "sub", name)
+					if err := os.WriteFile(file, []byte("1"), testFilePerm); err != nil {
+						t.Fatal(err)
+					}
+					waitForEvent(t, w, testEventTimeout, func(ev Event) bool { return ev.Kind == Create && samePath(ev.Path, file) })
+					drainEvents(w, testSettleTime)
+					outside = t.TempDir()
+				}
+			})
+		}
+	}
+}
+
+func TestAFlushReportsWhatARecreatedRootHolds(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "src")
+	if err := os.Mkdir(src, testDirPerm); err != nil {
+		t.Fatal(err)
+	}
+	w, err := New(WithPaths(Literal(src)+"/**"), WithFlushOnly())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	if err := errors.Join(os.RemoveAll(src), os.Mkdir(src, testDirPerm)); err != nil {
+		if isWindows {
+			t.Skipf("the directory cannot be recreated while it is watched: %v", err)
+		}
+		t.Fatal(err)
+	}
+	file := filepath.Join(src, "f")
+	if err := os.WriteFile(file, []byte("1"), testFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for deadline := time.Now().Add(testEventTimeout); !found && time.Now().Before(deadline); {
+		if err := w.Flush(func(ev Event) { found = found || ev.Kind == Create && samePath(ev.Path, file) }); err != nil {
+			t.Fatal(err)
+		}
+		if exactFlush {
+			break
+		}
+	}
+	if !found {
+		t.Fatal("flush did not report a file in the recreated root")
+	}
+}
+
+func TestAnUnreadableDirectoryDoesNotAffectItsSiblings(t *testing.T) {
+	if isWindows || os.Geteuid() == 0 {
+		t.Skip("directory permissions do not stop this user from reading")
+	}
+	dir := t.TempDir()
+	locked := filepath.Join(dir, "locked")
+	if err := os.Mkdir(locked, testDirPerm); err != nil {
+		t.Fatal(err)
+	}
+	kept := filepath.Join(locked, "kept")
+	sibling := filepath.Join(dir, "sibling")
+	for _, path := range []string{kept, sibling} {
+		if err := os.WriteFile(path, []byte("1"), testFilePerm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w, err := New(WithPaths(Literal(dir) + "/**"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(locked, testDirPerm) }() //nolint:gosec // the test directory gets its own permissions back
+	if err := os.WriteFile(sibling, []byte("22"), testFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(testEventTimeout)
+	for {
+		select {
+		case ev := <-w.Events():
+			if ev.Kind == Delete {
+				t.Fatalf("nothing was deleted, got %+v", ev)
+			}
+			if ev.Path == sibling {
+				return
+			}
+		case <-deadline:
+			t.Fatal("the change next to an unreadable directory was not reported")
+		}
+	}
+}

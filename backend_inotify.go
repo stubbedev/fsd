@@ -242,8 +242,10 @@ func (b *inotifyBackend) process(buf []byte) bool {
 		aliases := slices.Clone(b.aliases[wd])
 		if mask&unix.IN_IGNORED != 0 {
 			b.unbindLocked(watched.path, wd)
+			b.loseRootLocked(watched.path)
 			for _, path := range aliases {
 				b.unbindLocked(path, wd)
+				b.loseRootLocked(path)
 			}
 			continue
 		}
@@ -441,7 +443,9 @@ func (b *inotifyBackend) rearmLocked(bt *batch) {
 	b.pathToWd = make(map[string]inotifyWatch, len(b.pathToWd))
 	clear(b.aliases)
 	for root, entry := range b.roots {
-		if err := b.syncRootLocked(root, entry, bt); err != nil && !errors.Is(err, unix.ENOENT) {
+		if err := b.syncRootLocked(root, entry, bt); gone(err) {
+			b.loseRootLocked(root)
+		} else if err != nil {
 			bt.fail(err)
 		}
 	}
@@ -678,6 +682,18 @@ func (b *inotifyBackend) removeTreeLocked(dir string) {
 		if isPathUnder(dir, path) {
 			b.rmWatchLocked(path, w.wd)
 		}
+	}
+	for root := range b.roots {
+		if isPathUnder(dir, root) {
+			b.loseRootLocked(root)
+		}
+	}
+}
+
+func (b *inotifyBackend) loseRootLocked(path string) {
+	if _, ok := b.roots[path]; ok {
+		delete(b.roots, path)
+		b.loopBatch.fail(&rootLostError{root: path})
 	}
 }
 

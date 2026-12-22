@@ -22,8 +22,10 @@ const (
 	errWatchRootMsg   = "watch %q: %w"
 	errRestoreRootMsg = "restore watch %q: %w"
 	errScanInitialMsg = "scan initial path %q: %w"
+	errRecoverRootMsg = "recover watch %q: %w"
 	errFlushMsg       = "flush pending changes: %w"
 	eventChanSize     = 64
+	recoverAttempts   = 8
 )
 
 type specGroup struct {
@@ -57,6 +59,11 @@ type Watcher struct {
 	plan        *rootPlan
 	droppedErrs atomic.Uint64
 	wg          sync.WaitGroup
+
+	recoverMu  sync.Mutex
+	lostMu     sync.Mutex
+	lost       []string
+	recovering atomic.Int64
 
 	flushMu   sync.Mutex
 	flushReq  chan []Event
@@ -176,7 +183,7 @@ func (w *Watcher) Add(patterns ...string) error {
 	}
 	if w.initial {
 		w.wg.Go(func() {
-			w.emitInitial(added)
+			w.emitInitial(flattenSpecs(added))
 		})
 	}
 	return nil
@@ -230,16 +237,15 @@ func (w *Watcher) Flush(handle func(Event)) error {
 	if err := w.be.flush(); err != nil {
 		return fmt.Errorf(errFlushMsg, err)
 	}
-	select {
-	case w.flushReq <- w.flushBuf[:0]:
-	case <-w.done:
-		return fmt.Errorf(errFlushMsg, ErrClosed)
+	pending, err := w.collect(w.flushBuf[:0])
+	if err != nil {
+		return err
 	}
-	var pending []Event
-	select {
-	case pending = <-w.flushResp:
-	case <-w.done:
-		return fmt.Errorf(errFlushMsg, ErrClosed)
+	if w.recovering.Load() > 0 {
+		w.recoverRoots()
+		if pending, err = w.collect(pending); err != nil {
+			return err
+		}
 	}
 	for _, ev := range pending {
 		handle(ev)
@@ -247,6 +253,73 @@ func (w *Watcher) Flush(handle func(Event)) error {
 	clear(pending)
 	w.flushBuf = pending[:0]
 	return nil
+}
+
+func (w *Watcher) collect(pending []Event) ([]Event, error) {
+	select {
+	case w.flushReq <- pending:
+	case <-w.done:
+		return nil, fmt.Errorf(errFlushMsg, ErrClosed)
+	}
+	select {
+	case pending = <-w.flushResp:
+		return pending, nil
+	case <-w.done:
+		return nil, fmt.Errorf(errFlushMsg, ErrClosed)
+	}
+}
+
+func (w *Watcher) rootLost(root string) {
+	w.recovering.Add(1)
+	w.lostMu.Lock()
+	w.lost = append(w.lost, root)
+	w.lostMu.Unlock()
+	if !w.onFlush {
+		w.wg.Go(w.recoverRoots)
+	}
+}
+
+func (w *Watcher) recoverRoots() {
+	w.recoverMu.Lock()
+	defer w.recoverMu.Unlock()
+	w.lostMu.Lock()
+	lost := w.lost
+	w.lost = nil
+	w.lostMu.Unlock()
+	for _, root := range lost {
+		specs, err := w.relocate(root)
+		if err != nil {
+			w.reportError(fmt.Errorf(errRecoverRootMsg, root, err))
+		}
+		w.emitInitial(specs)
+		w.recovering.Add(-1)
+	}
+}
+
+func (w *Watcher) relocate(root string) ([]*watchSpec, error) {
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
+	if w.closed {
+		return nil, nil
+	}
+	specs := w.plan.drop(root, flattenSpecs(w.groups))
+	if len(specs) == 0 {
+		return nil, nil
+	}
+	var err error
+	for range recoverAttempts {
+		locate(specs)
+		change := w.plan.add(specs)
+		if err = w.applyChange(change); err == nil {
+			return specs, nil
+		}
+		w.plan.revert(change)
+		w.restoreChange(change)
+		if !errors.Is(err, fs.ErrNotExist) {
+			break
+		}
+	}
+	return nil, err
 }
 
 func (w *Watcher) Close() error {
@@ -275,10 +348,20 @@ func flattenSpecs(groups []*specGroup) []*watchSpec {
 
 func locateSpecs(groups []*specGroup) []*watchSpec {
 	specs := flattenSpecs(groups)
-	for _, spec := range specs {
-		spec.existing = existingDirRoot(spec.root)
-	}
+	locate(specs)
 	return specs
+}
+
+func locate(specs []*watchSpec) {
+	found := make(map[string]string)
+	for _, spec := range specs {
+		existing, ok := found[spec.root]
+		if !ok {
+			existing = existingDirRoot(spec.root)
+			found[spec.root] = existing
+		}
+		spec.existing = existing
+	}
 }
 
 func (w *Watcher) prune(dir string) bool {
@@ -568,6 +651,10 @@ func (w *Watcher) pump() {
 			overflowed = true
 			return
 		}
+		if lost, ok := errors.AsType[*rootLostError](err); ok {
+			w.rootLost(lost.root)
+			return
+		}
 		w.reportError(err)
 	}
 	handle := func(raw rawEvent) {
@@ -677,13 +764,11 @@ func (w *Watcher) pump() {
 	}
 }
 
-func (w *Watcher) emitInitial(groups []*specGroup) {
+func (w *Watcher) emitInitial(specs []*watchSpec) {
 	prune := w.pruneFn
 	found := make(map[string]bool)
-	for _, group := range groups {
-		for _, spec := range group.specs {
-			w.scanInitial(spec, prune, found)
-		}
+	for _, spec := range specs {
+		w.scanInitial(spec, prune, found)
 	}
 	paths := make([]string, 0, len(found))
 	for path := range found {

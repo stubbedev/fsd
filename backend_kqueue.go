@@ -465,16 +465,9 @@ func (b *kqueueBackend) removeNodeLocked(node *kqueueNode) {
 	delete(b.byPath, node.path)
 }
 
-func (b *kqueueBackend) removeTreeLocked(root string) {
-	for path, node := range b.byPath {
-		if isPathUnder(root, path) {
-			b.removeNodeLocked(node)
-		}
-	}
-}
-
 func (b *kqueueBackend) deleteTreeLocked(path string, isDir bool, bt *batch) {
-	if node, ok := b.byPath[path]; ok && node.entries != nil {
+	if node, ok := b.byPath[path]; ok {
+		b.removeNodeLocked(node)
 		for name, entry := range node.entries {
 			b.deleteTreeLocked(joinPath(path, name), entry.isDir, bt)
 		}
@@ -529,7 +522,7 @@ func (b *kqueueBackend) listDirLocked(dir *kqueueNode, kw kqueueWalk, stack []*k
 		dir.entries[name] = kqueueEntry{isDir: isDir, seen: b.gen}
 		if !isDir {
 			if regular {
-				if _, err := b.addNodeLocked(path, false, kw.bt); err != nil {
+				if _, err := b.addNodeLocked(path, false, kw.bt); err != nil && !errors.Is(err, os.ErrNotExist) {
 					kw.bt.fail(err)
 				}
 			}
@@ -542,7 +535,9 @@ func (b *kqueueBackend) listDirLocked(dir *kqueueNode, kw kqueueWalk, stack []*k
 		}
 		child, err := b.addNodeLocked(path, true, kw.bt)
 		if err != nil {
-			kw.bt.fail(err)
+			if !errors.Is(err, os.ErrNotExist) {
+				kw.bt.fail(err)
+			}
 			return
 		}
 		stack = append(stack, child)
@@ -617,21 +612,24 @@ func (b *kqueueBackend) dirEventLocked(node *kqueueNode, fflags uint32, bt *batc
 
 func (b *kqueueBackend) dirGoneLocked(node *kqueueNode, bt *batch) {
 	path := node.path
-	var st unix.Stat_t
-	if err := unix.Stat(path, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR {
-		if _, parentWatched := b.byPath[filepath.Dir(path)]; parentWatched {
-			return
-		}
+	if _, isRoot := b.roots[path]; isRoot {
 		b.deleteTreeLocked(path, true, bt)
-		b.removeTreeLocked(path)
+		delete(b.roots, path)
+		bt.fail(&rootLostError{root: path})
 		return
 	}
-	b.removeTreeLocked(path)
+	var st unix.Stat_t
+	if err := unix.Stat(path, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		if _, parentWatched := b.byPath[filepath.Dir(path)]; !parentWatched {
+			b.deleteTreeLocked(path, true, bt)
+		}
+		return
+	}
 	prune, ok := b.roots.pruneFor(path)
+	b.deleteTreeLocked(path, true, bt)
 	if !ok {
 		return
 	}
-	bt.add(path, Delete, true)
 	bt.add(path, Create, true)
 	b.gen++
 	if err := b.walkLocked(path, kqueueWalk{prune: prune, bt: bt, onFile: b.adoptFile, onDir: b.adoptDir}); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -655,7 +653,6 @@ func (b *kqueueBackend) rescanLocked(dir *kqueueNode, bt *batch) {
 		if existed {
 			path := joinPath(dir.path, name)
 			b.deleteTreeLocked(path, old.isDir, bt)
-			b.removeTreeLocked(path)
 		}
 		created = append(created, kqueueCreated{name: name, isDir: isDir, regular: regular})
 	})
@@ -673,7 +670,6 @@ func (b *kqueueBackend) rescanLocked(dir *kqueueNode, bt *batch) {
 		}
 		path := joinPath(dir.path, name)
 		b.deleteTreeLocked(path, entry.isDir, bt)
-		b.removeTreeLocked(path)
 		delete(dir.entries, name)
 	}
 	adopt := kqueueWalk{prune: prune, bt: bt, onFile: b.adoptFile, onDir: b.adoptDir}
@@ -706,7 +702,7 @@ func (b *kqueueBackend) fileEventLocked(node *kqueueNode, fflags uint32, bt *bat
 	b.removeNodeLocked(node)
 	var st unix.Stat_t
 	if err := unix.Stat(path, &st); err == nil && st.Mode&unix.S_IFMT == unix.S_IFREG {
-		if _, err := b.addNodeLocked(path, false, bt); err != nil {
+		if _, err := b.addNodeLocked(path, false, bt); err != nil && !errors.Is(err, os.ErrNotExist) {
 			bt.fail(err)
 		}
 		bt.add(path, Modify, false)

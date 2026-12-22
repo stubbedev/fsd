@@ -1,8 +1,11 @@
 package fsd
 
+import "fmt"
+
 const (
 	defaultErrorBuffer = 64
 	backendEventBuffer = 64
+	errRootLostMsg     = "fsd: watched directory %q is gone"
 )
 
 type rawEvent struct {
@@ -56,6 +59,12 @@ func (bt *batch) add(path string, kind EventKind, isDir bool) {
 func (bt *batch) fail(err error) {
 	bt.errs = append(bt.errs, err)
 }
+
+type rootLostError struct {
+	root string
+}
+
+func (e *rootLostError) Error() string { return fmt.Sprintf(errRootLostMsg, e.root) }
 
 type sink struct {
 	out  chan rawEvent
