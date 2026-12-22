@@ -13,7 +13,7 @@ and has no dependencies beyond `golang.org/x/sys`. It never needs cgo.
 | Linux | inotify, one non-recursive watch per directory |
 | macOS | FSEvents |
 | FreeBSD, OpenBSD, NetBSD, DragonFly BSD | kqueue `EVFILT_VNODE` watches |
-| Windows | `ReadDirectoryChangesW` with one handle per root, recursive only where a pattern needs it |
+| Windows | `ReadDirectoryChangesExW` with one handle per root, recursive only where a pattern needs it |
 | Everything else | polling fallback |
 
 The kernel notification backends use no polling, no per-event goroutines and no
@@ -156,7 +156,8 @@ per-event allocations. Adding a pattern under an already watched root only
 walks the new pattern's directory. When a pattern has a static prefix such as
 `src/**/*.go`, that prefix becomes the watch root, so unrelated directories are
 never watched. Excluded subtrees whose pattern covers all descendants, such as
-`**/node_modules/**`, are skipped during traversal on Linux and BSD/macOS.
+`**/node_modules/**`, are skipped by every directory walk, and on Linux and
+the BSDs are never watched.
 
 ## Platform notes
 
@@ -172,7 +173,8 @@ never watched. Excluded subtrees whose pattern covers all descendants, such as
   ambiguous change is resolved with one `lstat`. Symlinked roots such as
   `/var` are reported under the path that was watched. FSEvents can deliver
   changes made just before a root was added; for a few seconds after a root
-  is added, one `lstat` drops events whose path was last changed before it.
+  is added, one `lstat` drops a creation of a path born before the root and a
+  modification or rename of a path last changed before it.
 - BSD: kqueue requires an open descriptor per watched directory and regular
   file. Directory changes are detected by comparing directory listings.
   Registrations are batched into one `kevent` call where the OS supports
@@ -190,7 +192,9 @@ never watched. Excluded subtrees whose pattern covers all descendants, such as
   notifications do not fire.
 - On every platform, removing a watch pattern drops the kernel watches that no
   remaining pattern needs.
-- Symbolic links to directories are not followed.
+- Symbolic links to directories are not followed while walking a tree. A
+  pattern whose directory is reached through a symlink, such as one under
+  `/tmp` on macOS, gets a watch root of its own at that path.
 
 ## Development
 
