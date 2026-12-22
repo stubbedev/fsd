@@ -28,6 +28,7 @@ type fakeBackend struct {
 	watchErrs  map[string]error
 	full       int
 	closedFlag bool
+	hints      kernelHints
 }
 
 func newFakeBackend() *fakeBackend {
@@ -104,6 +105,9 @@ func (f *fakeBackend) close() error {
 
 func (f *fakeBackend) push(t *testing.T, kind EventKind, path string, isDir bool) {
 	t.Helper()
+	if !f.hints.accepts(kind, path) {
+		return
+	}
 	select {
 	case f.eventsCh <- rawEvent{path: path, kind: kind, isDir: isDir}:
 	default:
@@ -119,7 +123,10 @@ func (f *fakeBackend) pushErr(t *testing.T, err error) {
 func newFakeWatcher(tb testing.TB, base string, fb *fakeBackend, opts ...Option) *Watcher {
 	tb.Helper()
 	opts = append([]Option{WithBaseDir(base), WithBuffer(fakeEventBuffer)}, opts...)
-	w, err := newWatcher(func(kernelHints) (backend, error) { return fb, nil }, opts...)
+	w, err := newWatcher(func(hints kernelHints) (backend, error) {
+		fb.hints = hints
+		return fb, nil
+	}, opts...)
 	if err != nil {
 		tb.Fatalf("new watcher: %v", err)
 	}

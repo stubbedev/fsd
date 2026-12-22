@@ -136,6 +136,7 @@ func newBackend(hints kernelHints) (backend, error) {
 		receipts:   make([]unix.Kevent_t, kqueueMaxPending),
 		wakeBuf:    make([]byte, kqueueWakeBufSize),
 		ignorePath: func(string) {},
+		loopBatch:  batch{accepts: hints.accepts},
 	}
 	b.adoptFile = func(path string) { b.loopBatch.add(path, Create, false) }
 	b.adoptDir = func(path string) { b.loopBatch.add(path, Create, true) }

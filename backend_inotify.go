@@ -123,8 +123,9 @@ func newBackend(hints kernelHints) (backend, error) {
 		direntBuf:  make([]byte, direntBufSize),
 		ignoreFile: func(string, []byte) {},
 		ignoreDir:  func(string) {},
+		loopBatch:  batch{accepts: hints.accepts},
 	}
-	b.adoptFile = func(dir string, name []byte) { b.loopBatch.add(b.joinPathLocked(dir, name), Create, false) }
+	b.adoptFile = func(dir string, name []byte) { b.loopBatch.addBorrowed(b.joinViewLocked(dir, name), Create, false) }
 	b.adoptDir = func(path string) { b.loopBatch.add(path, Create, true) }
 	b.readOnce = b.readAvailable
 	b.drain = b.drainAvailable
@@ -270,12 +271,13 @@ func (b *inotifyBackend) handleLocked(watched inotifyTarget, wd int32, mask uint
 	isDir := mask&unix.IN_ISDIR != 0
 	switch {
 	case mask&(unix.IN_CREATE|unix.IN_MOVED_TO) != 0:
-		target := b.joinPathLocked(dirPath, name)
-		bt.add(target, Create, isDir)
+		target := b.joinViewLocked(dirPath, name)
+		bt.addBorrowed(target, Create, isDir)
 		switch {
 		case isDir:
-			b.adoptTreeLocked(target)
+			b.adoptTreeLocked(strings.Clone(target))
 		case b.pathToWd[dirPath].mask&unix.IN_MODIFY == 0 && b.hints.watchesFile(target):
+			target = strings.Clone(target)
 			if w, stale := b.pathToWd[target]; stale && w.file {
 				b.rmWatchLocked(target, w.wd)
 			}
@@ -284,20 +286,20 @@ func (b *inotifyBackend) handleLocked(watched inotifyTarget, wd int32, mask uint
 			}
 		}
 	case mask&unix.IN_DELETE != 0:
-		target := b.joinPathLocked(dirPath, name)
-		bt.add(target, Delete, isDir)
+		target := b.joinViewLocked(dirPath, name)
+		bt.addBorrowed(target, Delete, isDir)
 		if w, watched := b.pathToWd[target]; isDir && watched {
 			b.unbindLocked(target, w.wd)
 		}
 	case mask&unix.IN_MOVED_FROM != 0:
-		target := b.joinPathLocked(dirPath, name)
-		bt.add(target, Delete, isDir)
+		target := b.joinViewLocked(dirPath, name)
+		bt.addBorrowed(target, Delete, isDir)
 		if isDir {
 			b.removeTreeLocked(target)
 		}
 	case mask&unix.IN_MODIFY != 0:
 		if !isDir {
-			bt.add(b.joinPathLocked(dirPath, name), Modify, false)
+			bt.addBorrowed(b.joinViewLocked(dirPath, name), Modify, false)
 		}
 	case mask&unix.IN_MOVE_SELF != 0:
 		if !b.stillAtLocked(dirPath, wd) {
@@ -453,6 +455,12 @@ func (b *inotifyBackend) rearmLocked(bt *batch) {
 		if _, kept := b.wdToPath[wd]; !kept {
 			_, _ = unix.InotifyRmWatch(b.fd, uint32(wd)) //nolint:gosec // inotify watch descriptors fit in uint32
 		}
+	}
+}
+
+func (bt *batch) addBorrowed(path string, kind EventKind, isDir bool) {
+	if bt.accepts(kind, path) {
+		bt.events = append(bt.events, rawEvent{path: strings.Clone(path), kind: kind, isDir: isDir})
 	}
 }
 

@@ -228,7 +228,7 @@ type fseventsBackend struct {
 	dirStack  []string
 }
 
-func newBackend(kernelHints) (backend, error) {
+func newBackend(hints kernelHints) (backend, error) {
 	lib, err := loadFSEvents()
 	if err != nil {
 		return nil, err
@@ -248,14 +248,15 @@ func newBackend(kernelHints) (backend, error) {
 	sem, _, _ := libcCall(lib.semCreate, 0, 0, 0, 0, 0, 0)
 	shared := &fseventsShared{write: lib.write, wait: lib.semWait, fd: uintptr(pipe[1]), sem: sem}
 	b := &fseventsBackend{
-		sink:   newSink(),
-		lib:    lib,
-		shared: shared,
-		ctx:    &fseventsContext{info: shared},
-		queue:  queue,
-		wakeR:  os.NewFile(uintptr(pipe[0]), fseventsPipeName),
-		wakeW:  os.NewFile(uintptr(pipe[1]), fseventsPipeName),
-		lastID: fseventsSinceNow,
+		sink:      newSink(),
+		lib:       lib,
+		shared:    shared,
+		ctx:       &fseventsContext{info: shared},
+		queue:     queue,
+		wakeR:     os.NewFile(uintptr(pipe[0]), fseventsPipeName),
+		wakeW:     os.NewFile(uintptr(pipe[1]), fseventsPipeName),
+		lastID:    fseventsSinceNow,
+		loopBatch: batch{accepts: hints.accepts},
 	}
 	b.snapshot.Store(&[]fseventsRoot{})
 	b.wg.Go(b.loop)

@@ -65,6 +65,7 @@ func newBackend(hints kernelHints) (backend, error) {
 		next:     make(pollSnapshot),
 		knownBuf: make(pollSnapshot),
 		failing:  make(map[string]struct{}),
+		loopBuf:  batch{accepts: hints.accepts},
 	}
 	if !hints.flushOnly() {
 		b.wg.Go(b.loop)

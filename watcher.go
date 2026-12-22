@@ -473,9 +473,6 @@ func (w *Watcher) switchPlan(next *rootPlan, removed []*watchSpec) ([]string, er
 }
 
 func (w *Watcher) translate(raw rawEvent) (Event, bool) {
-	if !w.accept(raw) {
-		return Event{}, false
-	}
 	ev := Event{
 		Kind:  raw.kind,
 		Path:  raw.path,
@@ -488,11 +485,11 @@ func (w *Watcher) translate(raw rawEvent) (Event, bool) {
 	return ev, true
 }
 
-func (w *Watcher) accept(raw rawEvent) bool {
-	if !w.kinds.has(raw.kind) {
+func (w *Watcher) accepts(kind EventKind, path string) bool {
+	if !w.kinds.has(kind) {
 		return false
 	}
-	slash := filepath.ToSlash(raw.path)
+	slash := filepath.ToSlash(path)
 	if !w.index.match(slash) {
 		return false
 	}
@@ -772,7 +769,9 @@ func (w *Watcher) emitInitial(specs []*watchSpec) {
 	}
 	paths := make([]string, 0, len(found))
 	for path := range found {
-		paths = append(paths, path)
+		if w.accepts(Create, path) {
+			paths = append(paths, path)
+		}
 	}
 	slices.Sort(paths)
 	for _, path := range paths {

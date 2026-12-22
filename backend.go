@@ -21,6 +21,7 @@ type kernelHints interface {
 	eachLiteralFile(dir string, fn func(name string))
 	watchesFile(path string) bool
 	reportsModify() bool
+	accepts(kind EventKind, path string) bool
 	flushOnly() bool
 }
 
@@ -48,12 +49,15 @@ type backend interface {
 }
 
 type batch struct {
-	events []rawEvent
-	errs   []error
+	accepts func(kind EventKind, path string) bool
+	events  []rawEvent
+	errs    []error
 }
 
 func (bt *batch) add(path string, kind EventKind, isDir bool) {
-	bt.events = append(bt.events, rawEvent{path: path, kind: kind, isDir: isDir})
+	if bt.accepts(kind, path) {
+		bt.events = append(bt.events, rawEvent{path: path, kind: kind, isDir: isDir})
+	}
 }
 
 func (bt *batch) fail(err error) {

@@ -99,14 +99,15 @@ func newBackend(hints kernelHints) (backend, error) {
 		mask |= winModifyMask
 	}
 	b := &windowsBackend{
-		sink:    newSink(),
-		mask:    mask,
-		port:    port,
-		roots:   make(map[uintptr]*winRoot),
-		byPath:  make(map[string]*winRoot),
-		nextKey: winFirstRootKey,
-		scratch: make([]byte, 0, winPathScratchSize),
-		pulled:  hints.flushOnly(),
+		sink:      newSink(),
+		mask:      mask,
+		port:      port,
+		roots:     make(map[uintptr]*winRoot),
+		byPath:    make(map[string]*winRoot),
+		nextKey:   winFirstRootKey,
+		scratch:   make([]byte, 0, winPathScratchSize),
+		pulled:    hints.flushOnly(),
+		loopBatch: batch{accepts: hints.accepts},
 	}
 	if !b.pulled {
 		b.wg.Go(b.loop)

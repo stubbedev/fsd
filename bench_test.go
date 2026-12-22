@@ -46,6 +46,9 @@ func BenchmarkTranslate(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
+		if !w.accepts(raw.kind, raw.path) {
+			b.Fatal("rejected")
+		}
 		if _, ok := w.translate(raw); !ok {
 			b.Fatal("event filtered")
 		}
@@ -158,6 +161,31 @@ func BenchmarkAddLiteralFile(b *testing.B) {
 				}
 			}
 			b.StartTimer()
+		}
+	}
+}
+
+func BenchmarkUnmatchedWrites(b *testing.B) {
+	dir := b.TempDir()
+	w, err := New(WithBaseDir(dir), WithPaths("**/*.go"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	var logs [2]*os.File
+	for i := range logs {
+		if logs[i], err = os.Create(filepath.Join(dir, strconv.Itoa(i))); err != nil {
+			b.Fatal(err)
+		}
+		defer func() { _ = logs[i].Close() }()
+	}
+	line := []byte("x")
+	b.ReportAllocs()
+	for b.Loop() {
+		for _, log := range logs {
+			if _, err := log.WriteAt(line, 0); err != nil {
+				b.Fatal(err)
+			}
 		}
 	}
 }
