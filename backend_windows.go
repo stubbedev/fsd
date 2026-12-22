@@ -32,7 +32,6 @@ const (
 	winNoNextEntry       = 0
 	winUTF16UnitSize     = 2
 	winUTF16PairSize     = 2 * winUTF16UnitSize
-	winBufCount          = 2
 	winExtNextOffset     = 0
 	winExtActionOffset   = 4
 	winExtAttrsOffset    = 56
@@ -61,8 +60,7 @@ type winRoot struct {
 	subtree   bool
 	mask      uint32
 	ov        windows.Overlapped
-	bufs      [winBufCount][]byte
-	active    int
+	buf       []byte
 	cancelled bool
 }
 
@@ -81,6 +79,7 @@ type windowsBackend struct {
 	pulled  bool
 	flushes []chan struct{}
 
+	spare     []byte
 	scratch   []byte
 	dirStack  []string
 	loopBatch batch
@@ -105,6 +104,7 @@ func newBackend(hints kernelHints) (backend, error) {
 		roots:     make(map[uintptr]*winRoot),
 		byPath:    make(map[string]*winRoot),
 		nextKey:   winFirstRootKey,
+		spare:     make([]byte, winReadBufSize),
 		scratch:   make([]byte, 0, winPathScratchSize),
 		pulled:    hints.flushOnly(),
 		loopBatch: batch{accepts: hints.accepts},
@@ -140,14 +140,18 @@ func (b *windowsBackend) watch(root watchRoot, prune pruneFunc) error {
 	if b.closed {
 		return ErrClosed
 	}
-	if r, ok := b.byPath[root.path]; ok {
-		if r.subtree == root.subtree {
-			r.prune = prune
-			return nil
-		}
-		b.cancelLocked(r)
+	old, replaced := b.byPath[root.path]
+	if replaced && old.subtree == root.subtree {
+		old.prune = prune
+		return nil
 	}
-	return b.openLocked(root, prune)
+	if err := b.openLocked(root, prune); err != nil {
+		return err
+	}
+	if replaced {
+		b.cancelLocked(old)
+	}
+	return nil
 }
 
 func (b *windowsBackend) extend(root watchRoot, prune pruneFunc, _ []watchRegion) error {
@@ -176,7 +180,7 @@ func (b *windowsBackend) openLocked(watched watchRoot, prune pruneFunc) error {
 		prune:   prune,
 		subtree: watched.subtree,
 		mask:    b.mask,
-		bufs:    [winBufCount][]byte{make([]byte, winReadBufSize), make([]byte, winReadBufSize)},
+		buf:     make([]byte, winReadBufSize),
 	}
 	if err := r.read(); err != nil {
 		_ = windows.CloseHandle(handle)
@@ -201,7 +205,7 @@ func (b *windowsBackend) cancelLocked(r *winRoot) {
 		return
 	}
 	r.cancelled = true
-	delete(b.byPath, r.path)
+	b.unnameLocked(r)
 	_ = windows.CancelIoEx(r.handle, &r.ov)
 }
 
@@ -213,11 +217,10 @@ func (r *winRoot) watchSubtree() uintptr {
 }
 
 func (r *winRoot) read() error {
-	buf := r.bufs[r.active]
 	ok, _, err := syscall.SyscallN(procReadDirectoryChangesExW.Addr(),
 		uintptr(r.handle),
-		uintptr(unsafe.Pointer(&buf[0])), //nolint:gosec // the buffer stays referenced by r until its completion is dequeued
-		uintptr(len(buf)),
+		uintptr(unsafe.Pointer(&r.buf[0])), //nolint:gosec // the buffer stays referenced by r until its completion is dequeued
+		uintptr(len(r.buf)),
 		r.watchSubtree(),
 		uintptr(r.mask),
 		0,
@@ -356,7 +359,7 @@ func (b *windowsBackend) complete(key uintptr, n uint32, ioErr error) {
 		b.mu.Unlock()
 		return
 	}
-	if r.cancelled || ioErr != nil {
+	if b.closed || ioErr != nil {
 		b.releaseLocked(r)
 		b.mu.Unlock()
 		if !r.cancelled {
@@ -364,9 +367,11 @@ func (b *windowsBackend) complete(key uintptr, n uint32, ioErr error) {
 		}
 		return
 	}
-	filled := r.bufs[r.active][:n]
-	r.active ^= 1
-	if err := r.read(); err != nil {
+	filled := r.buf[:n]
+	r.buf, b.spare = b.spare, r.buf
+	if r.cancelled {
+		b.releaseLocked(r)
+	} else if err := r.read(); err != nil {
 		bt.fail(err)
 		b.releaseLocked(r)
 	}
@@ -383,6 +388,10 @@ func (b *windowsBackend) complete(key uintptr, n uint32, ioErr error) {
 func (b *windowsBackend) releaseLocked(r *winRoot) {
 	_ = windows.CloseHandle(r.handle)
 	delete(b.roots, r.key)
+	b.unnameLocked(r)
+}
+
+func (b *windowsBackend) unnameLocked(r *winRoot) {
 	if b.byPath[r.path] == r {
 		delete(b.byPath, r.path)
 	}
