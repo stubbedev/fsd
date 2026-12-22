@@ -889,3 +889,27 @@ func TestAWatchedRootThatIsMovedAwayIsReportedAsDeleted(t *testing.T) {
 		return ev.Kind == Delete && ev.IsDir && samePath(ev.Path, src)
 	})
 }
+
+func TestAWriteLongAfterACreationIsNoSecondCreation(t *testing.T) {
+	dir := t.TempDir()
+	w, err := New(WithPaths(Literal(dir) + "/*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	file := filepath.Join(dir, "f")
+	if err := os.WriteFile(file, []byte("1"), testFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	waitForEvent(t, w, testEventTimeout, func(ev Event) bool { return ev.Kind == Create && samePath(ev.Path, file) })
+	drainEvents(w, testQuietTime)
+	if err := os.WriteFile(file, []byte("22"), testFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	waitForEvent(t, w, testEventTimeout, func(ev Event) bool {
+		if ev.Kind == Create {
+			t.Fatalf("a write was reported as a creation: %+v", ev)
+		}
+		return ev.Kind == Modify && samePath(ev.Path, file)
+	})
+}

@@ -25,6 +25,7 @@ const nestRoots = false
 const (
 	fseventsFineFS         = "apfs"
 	fseventsHistoryWindow  = 5 * time.Second
+	fseventsBirthMemory    = time.Minute
 	fseventsSinceNow       = ^uint64(0)
 	fseventsFlagNoDefer    = 0x00000002
 	fseventsFlagFileEvents = 0x00000010
@@ -38,7 +39,8 @@ const (
 	fseventsItemModified   = 0x00001000
 	fseventsItemIsDir      = 0x00020000
 	fseventsDroppedMask    = fseventsMustScanSubs | fseventsUserDropped | fseventsKernelDropped
-	fseventsItemMask       = fseventsItemCreated | fseventsItemRemoved | fseventsItemRenamed | fseventsItemModified
+	fseventsItemMask       = fseventsMovedMask | fseventsItemModified
+	fseventsMovedMask      = fseventsItemCreated | fseventsItemRemoved | fseventsItemRenamed
 	fseventsWakeBufSize    = 1
 	fseventsPipeName       = "fsevents"
 	cfStringEncodingUTF8   = 0x08000100
@@ -192,6 +194,35 @@ type fseventsRoot struct {
 	coarse   bool
 }
 
+type fseventsBirth struct {
+	inode uint64
+	born  int64
+}
+
+type fseventsBirths struct {
+	recent  map[string]fseventsBirth
+	older   map[string]fseventsBirth
+	rotated time.Time
+}
+
+func (k *fseventsBirths) announce(path string, st *unix.Stat_t) (first bool) {
+	if now := time.Now(); now.Sub(k.rotated) > fseventsBirthMemory {
+		k.recent, k.older, k.rotated = make(map[string]fseventsBirth), k.recent, now
+	}
+	birth := fseventsBirth{inode: st.Ino, born: st.Btim.Nano()}
+	known, ok := k.recent[path]
+	if !ok {
+		known, ok = k.older[path]
+	}
+	k.recent[path] = birth
+	return !ok || known != birth
+}
+
+func (k *fseventsBirths) forget(path string) {
+	delete(k.recent, path)
+	delete(k.older, path)
+}
+
 type fseventsRecord struct {
 	path  string
 	flags uint32
@@ -223,6 +254,7 @@ type fseventsBackend struct {
 	lastID uint64
 	closed bool
 
+	births    fseventsBirths
 	loopBatch batch
 	records   []fseventsRecord
 	dirStack  []string
@@ -483,11 +515,19 @@ func (b *fseventsBackend) process() {
 				continue
 			}
 			path := joinPath(root.path, rel)
-			if rel == "" && rootGone(path, rec.flags) {
+			var st *unix.Stat_t
+			if rec.flags&fseventsMovedMask != 0 || root.fresh() {
+				st = lstat(path)
+			}
+			if rel == "" && st == nil && rec.flags&(fseventsItemRemoved|fseventsItemRenamed) != 0 {
 				bt.addRootDeletion(path, scopeRootGone)
 				continue
 			}
-			b.classify(path, withoutHistory(path, rec.flags, root), root.prune, bt)
+			flags := rec.flags
+			if st != nil && root.fresh() {
+				flags = withoutHistory(st, flags, root)
+			}
+			b.classify(path, flags, st, root.prune, bt)
 		}
 	}
 	clear(b.records)
@@ -495,25 +535,19 @@ func (b *fseventsBackend) process() {
 	b.deliver(bt)
 }
 
-func rootGone(path string, flags uint32) bool {
-	if flags&(fseventsItemRemoved|fseventsItemRenamed) == 0 {
-		return false
-	}
-	_, err := os.Lstat(path)
-	return errors.Is(err, os.ErrNotExist)
-}
-
-func withoutHistory(path string, flags uint32, root *fseventsRoot) uint32 {
-	if flags&(fseventsItemCreated|fseventsItemModified|fseventsItemRenamed) == 0 {
-		return flags
-	}
-	if time.Now().UnixNano()-root.start > int64(fseventsHistoryWindow) {
-		return flags
-	}
+func lstat(path string) *unix.Stat_t {
 	var st unix.Stat_t
 	if err := unix.Lstat(path, &st); err != nil {
-		return flags
+		return nil
 	}
+	return &st
+}
+
+func (r *fseventsRoot) fresh() bool {
+	return time.Now().UnixNano()-r.start <= int64(fseventsHistoryWindow)
+}
+
+func withoutHistory(st *unix.Stat_t, flags uint32, root *fseventsRoot) uint32 {
 	if root.predates(st.Btim.Nano()) {
 		flags &^= fseventsItemCreated
 	}
@@ -530,37 +564,27 @@ func (r *fseventsRoot) predates(changed int64) bool {
 	return changed < r.start
 }
 
-func (b *fseventsBackend) classify(path string, f uint32, prune pruneFunc, bt *batch) {
+func (b *fseventsBackend) classify(path string, f uint32, st *unix.Stat_t, prune pruneFunc, bt *batch) {
 	isDir := f&fseventsItemIsDir != 0
-	created := f&fseventsItemCreated != 0
-	removed := f&fseventsItemRemoved != 0
-	renamed := f&fseventsItemRenamed != 0
 	modified := f&fseventsItemModified != 0 && !isDir
+	moved := f & fseventsMovedMask
 	switch {
-	case !created && !removed && !renamed:
+	case moved == 0:
 		if modified {
 			bt.add(path, Modify, false)
 		}
-	case created && !removed && !renamed:
-		b.created(path, isDir, modified, prune, bt)
-	case removed && !created && !renamed:
+	case moved == fseventsItemRemoved, moved != fseventsItemCreated && st == nil:
+		b.births.forget(path)
 		bt.add(path, Delete, isDir)
 	default:
-		if _, err := os.Lstat(path); err == nil {
-			b.created(path, isDir, modified, prune, bt)
-		} else {
-			bt.add(path, Delete, isDir)
+		if st == nil || b.births.announce(path, st) {
+			bt.add(path, Create, isDir)
+			if isDir {
+				b.dirStack = adoptTree(path, prune, bt, b.dirStack)
+			}
 		}
-	}
-}
-
-func (b *fseventsBackend) created(path string, isDir, modified bool, prune pruneFunc, bt *batch) {
-	bt.add(path, Create, isDir)
-	if isDir {
-		b.dirStack = adoptTree(path, prune, bt, b.dirStack)
-		return
-	}
-	if modified {
-		bt.add(path, Modify, false)
+		if modified {
+			bt.add(path, Modify, false)
+		}
 	}
 }
