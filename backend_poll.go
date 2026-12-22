@@ -52,6 +52,7 @@ type pollBackend struct {
 	next     pollSnapshot
 	knownBuf pollSnapshot
 	rootBuf  []pollRoot
+	failing  map[string]struct{}
 	loopBuf  batch
 }
 
@@ -63,6 +64,7 @@ func newBackend(hints kernelHints) (backend, error) {
 		snap:     make(pollSnapshot),
 		next:     make(pollSnapshot),
 		knownBuf: make(pollSnapshot),
+		failing:  make(map[string]struct{}),
 	}
 	if !hints.flushOnly() {
 		b.wg.Go(b.loop)
@@ -113,8 +115,15 @@ func (b *pollBackend) seed(root watchRoot, prune pruneFunc, regions []watchRegio
 				return fmt.Errorf(errPollScanMsg, region.path, err)
 			}
 		}
-		if err := scanInto(seen, pollRoot{path: region.path, prune: prune, subtree: region.kind == regionTree}); err != nil {
-			return err
+		scan := pollRoot{path: region.path, prune: prune, subtree: region.kind == regionTree}
+		var rootErr error
+		scanInto(seen, scan, func(dir string, err error) {
+			if dir == scan.path {
+				rootErr = err
+			}
+		})
+		if rootErr != nil {
+			return rootErr
 		}
 	}
 	b.mu.Lock()
@@ -145,25 +154,32 @@ func statInto(snap pollSnapshot, path string) error {
 	return nil
 }
 
-func scanInto(snap pollSnapshot, root pollRoot) error {
-	entries, err := os.ReadDir(root.path)
+func scanInto(snap pollSnapshot, root pollRoot, visited func(dir string, err error)) {
+	entries, err := readUnsorted(root.path)
 	if err != nil {
-		return fmt.Errorf(errPollScanMsg, root.path, err)
+		err = fmt.Errorf(errPollScanMsg, root.path, err)
 	}
+	visited(root.path, err)
 	for _, entry := range entries {
-		path := joinPath(root.path, entry.Name())
 		info, err := entry.Info()
 		if err != nil {
 			continue
 		}
+		path := joinPath(root.path, entry.Name())
 		snap[path] = pollEntry{isDir: entry.IsDir(), size: info.Size(), mod: info.ModTime()}
 		if entry.IsDir() && root.subtree && !root.prune(path) {
-			if err := scanInto(snap, pollRoot{path: path, prune: root.prune, subtree: true}); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return err
-			}
+			scanInto(snap, pollRoot{path: path, prune: root.prune, subtree: true}, visited)
 		}
 	}
-	return nil
+}
+
+func readUnsorted(dir string) ([]os.DirEntry, error) {
+	f, err := os.Open(dir) //nolint:gosec // dir lies under a watched root
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return f.ReadDir(-1)
 }
 
 func (b *pollBackend) loop() {
@@ -215,12 +231,22 @@ func (b *pollBackend) scanLocked() bool {
 	b.rootBuf = roots
 	bt := &b.loopBuf
 	next := b.next
-	for _, root := range roots {
-		if err := scanInto(next, root); err != nil {
+	known := b.knownBuf
+	visited := func(dir string, err error) {
+		if err == nil || errors.Is(err, fs.ErrNotExist) {
+			delete(b.failing, dir)
+			return
+		}
+		keepUnder(dir, next, known)
+		keepUnder(dir, next, b.snap)
+		if _, reported := b.failing[dir]; !reported {
+			b.failing[dir] = struct{}{}
 			bt.fail(err)
 		}
 	}
-	known := b.knownBuf
+	for _, root := range roots {
+		scanInto(next, root, visited)
+	}
 	under := func(path string) bool {
 		return slices.ContainsFunc(roots, func(r pollRoot) bool { return isPathUnder(r.path, path) })
 	}
@@ -256,4 +282,12 @@ func (b *pollBackend) scanLocked() bool {
 	clear(b.snap)
 	b.snap, b.next = next, b.snap
 	return b.deliver(bt)
+}
+
+func keepUnder(dir string, next, prior pollSnapshot) {
+	for path, entry := range prior {
+		if path != dir && isPathUnder(dir, path) {
+			next[path] = entry
+		}
+	}
 }
