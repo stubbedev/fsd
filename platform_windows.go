@@ -27,7 +27,7 @@ func isShortName(path string) bool {
 		return false
 	}
 	long := make([]uint16, windows.MAX_LONG_PATH)
-	n, err := windows.GetLongPathName(short, &long[0], uint32(len(long)))
+	n, err := windows.GetLongPathName(short, &long[0], windows.MAX_LONG_PATH)
 	return err == nil && !strings.EqualFold(filepath.Base(windows.UTF16ToString(long[:n])), base)
 }
 

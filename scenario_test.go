@@ -839,7 +839,7 @@ func TestAnUnreadableDirectoryDoesNotAffectItsSiblings(t *testing.T) {
 	if err := os.Chmod(locked, 0); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = os.Chmod(locked, testDirPerm) }() //nolint:gosec // the test directory gets its own permissions back
+	defer func() { _ = os.Chmod(locked, testDirPerm) }()
 	if err := os.WriteFile(sibling, []byte("22"), testFilePerm); err != nil {
 		t.Fatal(err)
 	}
