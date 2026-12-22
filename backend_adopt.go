@@ -40,7 +40,7 @@ func adoptDir(dir string, prune pruneFunc, bt *batch, stack []string) ([]string,
 	for {
 		entries, err := f.ReadDir(adoptReadDirChunk)
 		for _, entry := range entries {
-			path := dir + string(pathSep) + entry.Name()
+			path := joinPath(dir, entry.Name())
 			isDir := entry.IsDir()
 			bt.add(path, Create, isDir)
 			if isDir && !prune(path) {

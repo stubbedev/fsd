@@ -30,3 +30,26 @@ func TestRelUnder(t *testing.T) {
 		})
 	}
 }
+
+func TestJoinPath(t *testing.T) {
+	t.Parallel()
+	sep := string(pathSep)
+	tests := []struct {
+		name string
+		dir  string
+		base string
+		want string
+	}{
+		{name: "child", dir: sep + "a", base: "b", want: sep + "a" + sep + "b"},
+		{name: "child of the filesystem root", dir: sep, base: "b", want: sep + "b"},
+		{name: "no name", dir: sep + "a", base: "", want: sep + "a"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := joinPath(tc.dir, tc.base); got != tc.want {
+				t.Fatalf("joinPath(%q, %q) = %q, want %q", tc.dir, tc.base, got, tc.want)
+			}
+		})
+	}
+}

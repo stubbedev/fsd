@@ -35,3 +35,14 @@ func relUnder(root, path string, sep byte) (string, bool) {
 		return "", false
 	}
 }
+
+func joinPath(dir, name string) string {
+	switch {
+	case name == "":
+		return dir
+	case dir[len(dir)-1] == pathSep:
+		return dir + name
+	default:
+		return dir + string(pathSep) + name
+	}
+}

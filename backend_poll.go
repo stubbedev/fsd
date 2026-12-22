@@ -151,7 +151,7 @@ func scanInto(snap pollSnapshot, root pollRoot) error {
 		return fmt.Errorf(errPollScanMsg, root.path, err)
 	}
 	for _, entry := range entries {
-		path := root.path + string(pathSep) + entry.Name()
+		path := joinPath(root.path, entry.Name())
 		info, err := entry.Info()
 		if err != nil {
 			continue

@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"syscall"
 
@@ -729,18 +728,4 @@ func kqueueErrno(err error) int64 {
 		return int64(errno) //nolint:gosec // errno values are small
 	}
 	return int64(unix.EINVAL)
-}
-
-func joinPath(dir, name string) string {
-	if len(name) == 0 {
-		return dir
-	}
-	var sb strings.Builder
-	sb.Grow(len(dir) + len(name) + 1)
-	sb.WriteString(dir)
-	if len(dir) > 0 && dir[len(dir)-1] != pathSep {
-		sb.WriteByte(pathSep)
-	}
-	sb.WriteString(name)
-	return sb.String()
 }
