@@ -168,7 +168,8 @@ the BSDs are never watched.
   moved in with existing contents produce create events for the contents.
   Queue overflow reports `fsd.ErrOverflow` and re-arms watches.
 - macOS: one FSEvents stream covers every watch root, with no per-file
-  descriptors. CoreServices is loaded with `dlopen` when the first watcher is
+  descriptors. It restarts when roots are added or removed, so pass many
+  patterns to one `Add` or `Remove` call. CoreServices is loaded with `dlopen` when the first watcher is
   created, without cgo. FSEvents can merge flags for one path, so an
   ambiguous change is resolved with one `lstat`. Symlinked roots such as
   `/var` are reported under the path that was watched. FSEvents can deliver
@@ -190,8 +191,10 @@ the BSDs are never watched.
 - The polling fallback scans once per second. Build with `-tags fsd_poll` to
   use it on any platform, for example on network filesystems where kernel
   notifications do not fire.
-- When the directory a pattern is rooted at is deleted or moved away, the
-  nearest directory that still exists is watched until it returns. What it
+- When the directory a pattern is rooted at is deleted or moved away, a delete
+  of that directory is reported even though the pattern itself only covers what
+  is beneath it. A move away reports no deletes for the contents on Linux and
+  macOS, just as for any other directory moved out of a tree. The nearest directory that still exists is watched until it returns. What it
   holds by then is reported as created.
 - On every platform, removing a watch pattern drops the kernel watches that no
   remaining pattern needs.

@@ -86,7 +86,11 @@ func (b *pollBackend) close() error {
 	return nil
 }
 
-func (b *pollBackend) watch(root watchRoot, prune pruneFunc) error {
+func (b *pollBackend) watch(roots []watchRoot, prune pruneFunc) error {
+	return watchEach(roots, func(root watchRoot) error { return b.watchRoot(root, prune) })
+}
+
+func (b *pollBackend) watchRoot(root watchRoot, prune pruneFunc) error {
 	kind := regionDir
 	if root.subtree {
 		kind = regionTree
@@ -137,10 +141,12 @@ func (b *pollBackend) seed(root watchRoot, prune pruneFunc, regions []watchRegio
 	return nil
 }
 
-func (b *pollBackend) unwatch(root string) {
+func (b *pollBackend) unwatch(roots []string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	delete(b.roots, root)
+	for _, root := range roots {
+		delete(b.roots, root)
+	}
 }
 
 func statInto(snap pollSnapshot, path string) error {
@@ -234,14 +240,22 @@ func (b *pollBackend) scanLocked() bool {
 	next := b.next
 	known := b.knownBuf
 	visited := func(dir string, err error) {
-		if err == nil || errors.Is(err, fs.ErrNotExist) {
+		gone := errors.Is(err, fs.ErrNotExist)
+		if err == nil || gone && !slices.ContainsFunc(roots, func(r pollRoot) bool { return r.path == dir }) {
 			delete(b.failing, dir)
+			return
+		}
+		_, reported := b.failing[dir]
+		b.failing[dir] = struct{}{}
+		if gone {
+			if !reported {
+				bt.addRootDeletion(dir, scopeRootGone)
+			}
 			return
 		}
 		keepUnder(dir, next, known)
 		keepUnder(dir, next, b.snap)
-		if _, reported := b.failing[dir]; !reported {
-			b.failing[dir] = struct{}{}
+		if !reported {
 			bt.fail(err)
 		}
 	}

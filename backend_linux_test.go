@@ -21,7 +21,7 @@ func TestLinuxPrunedDirectoryNotWatched(t *testing.T) {
 	}
 	defer func() { _ = b.close() }()
 	prune := func(path string) bool { return filepath.Base(path) == "vendor" }
-	if err := b.watch(watchRoot{path: dir, subtree: true}, prune); err != nil {
+	if err := b.watch([]watchRoot{{path: dir, subtree: true}}, prune); err != nil {
 		t.Fatal(err)
 	}
 	vendor := filepath.Join(dir, "vendor")
@@ -68,13 +68,13 @@ func TestLinuxNarrowedPruneDropsWatches(t *testing.T) {
 		_, ok := b.pathToWd[path]
 		return ok
 	}
-	if err := b.watch(watchRoot{path: dir, subtree: true}, func(string) bool { return false }); err != nil {
+	if err := b.watch([]watchRoot{{path: dir, subtree: true}}, func(string) bool { return false }); err != nil {
 		t.Fatal(err)
 	}
 	if !watched(vendor) || !watched(nested) {
 		t.Fatal("vendor tree not watched before narrowing")
 	}
-	if err := b.watch(watchRoot{path: dir, subtree: true}, func(path string) bool { return path == vendor }); err != nil {
+	if err := b.watch([]watchRoot{{path: dir, subtree: true}}, func(path string) bool { return path == vendor }); err != nil {
 		t.Fatal(err)
 	}
 	if watched(vendor) || watched(nested) {

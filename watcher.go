@@ -19,8 +19,7 @@ const (
 	errNotDirBase     = "base directory %q is not a directory"
 	errGetwdMsg       = "get working directory: %w"
 	errAddPatternMsg  = "add watch pattern %q: %w"
-	errWatchRootMsg   = "watch %q: %w"
-	errRestoreRootMsg = "restore watch %q: %w"
+	errRestoreRootMsg = "restore watches: %w"
 	errScanInitialMsg = "scan initial path %q: %w"
 	errRecoverRootMsg = "recover watch %q: %w"
 	errFlushMsg       = "flush pending changes: %w"
@@ -244,11 +243,13 @@ func (w *Watcher) replan(removed, kept []*watchSpec) error {
 		w.restoreChange(change)
 		return err
 	}
-	for key := range touched {
+	var unused []string
+	for _, key := range sortedKeys(touched) {
 		if _, ok := w.plan.roots[key]; !ok {
-			w.be.unwatch(current.roots[key].path)
+			unused = append(unused, current.roots[key].path)
 		}
 	}
+	w.be.unwatch(unused)
 	return nil
 }
 
@@ -428,11 +429,12 @@ func sortedKeys[V any](m map[string]V) []string {
 }
 
 func (w *Watcher) applyChange(change *planChange) error {
+	added := make([]watchRoot, 0, len(change.watch))
 	for _, key := range sortedKeys(change.watch) {
-		root := *change.watch[key]
-		if err := w.be.watch(root, w.pruneFn); err != nil {
-			return fmt.Errorf(errWatchRootMsg, root.path, err)
-		}
+		added = append(added, *change.watch[key])
+	}
+	if err := w.be.watch(added, w.pruneFn); err != nil {
+		return err
 	}
 	for _, key := range sortedKeys(change.extend) {
 		root := *w.plan.roots[key]
@@ -440,21 +442,22 @@ func (w *Watcher) applyChange(change *planChange) error {
 			return fmt.Errorf(errWatchRootMsg, root.path, err)
 		}
 	}
+	dropped := make([]string, 0, len(change.dropped))
 	for _, key := range sortedKeys(change.dropped) {
-		w.be.unwatch(change.dropped[key].path)
+		dropped = append(dropped, change.dropped[key].path)
 	}
+	w.be.unwatch(dropped)
 	return nil
 }
 
 func (w *Watcher) restoreChange(change *planChange) {
-	for _, key := range sortedKeys(change.watch) {
-		if _, planned := w.plan.roots[key]; !planned {
-			w.be.unwatch(change.watch[key].path)
-		}
-	}
 	touched := make(map[string]struct{})
-	for key := range change.watch {
+	var unplanned []string
+	for _, key := range sortedKeys(change.watch) {
 		touched[key] = struct{}{}
+		if _, planned := w.plan.roots[key]; !planned {
+			unplanned = append(unplanned, change.watch[key].path)
+		}
 	}
 	for key := range change.extend {
 		touched[key] = struct{}{}
@@ -462,16 +465,15 @@ func (w *Watcher) restoreChange(change *planChange) {
 	for key := range change.dropped {
 		touched[key] = struct{}{}
 	}
+	var planned []watchRoot
 	for _, key := range sortedKeys(touched) {
-		if r, planned := w.plan.roots[key]; planned {
-			w.rewatch(*r)
+		if r, ok := w.plan.roots[key]; ok {
+			planned = append(planned, *r)
 		}
 	}
-}
-
-func (w *Watcher) rewatch(root watchRoot) {
-	if err := w.be.watch(root, w.pruneFn); err != nil {
-		w.reportError(fmt.Errorf(errRestoreRootMsg, root.path, err))
+	w.be.unwatch(unplanned)
+	if err := w.be.watch(planned, w.pruneFn); err != nil {
+		w.reportError(fmt.Errorf(errRestoreRootMsg, err))
 	}
 }
 
@@ -493,9 +495,14 @@ func (w *Watcher) accepts(kind EventKind, path string) bool {
 		return false
 	}
 	slash := filepath.ToSlash(path)
-	if !w.index.match(slash) {
-		return false
-	}
+	return w.index.match(slash) && w.selects(slash)
+}
+
+func (w *Watcher) reportsRoot(raw rawEvent) bool {
+	return w.kinds.has(raw.kind) && w.selects(filepath.ToSlash(raw.path))
+}
+
+func (w *Watcher) selects(slash string) bool {
 	if len(w.include) > 0 && !slices.ContainsFunc(w.include, func(m *pathMatcher) bool { return m.match(slash) }) {
 		return false
 	}
@@ -651,13 +658,15 @@ func (w *Watcher) pump() {
 			overflowed = true
 			return
 		}
-		if lost, ok := errors.AsType[*rootLostError](err); ok {
-			w.rootLost(lost.root)
-			return
-		}
 		w.reportError(err)
 	}
 	handle := func(raw rawEvent) {
+		if raw.scope == scopeRootLost {
+			defer w.rootLost(raw.path)
+		}
+		if raw.scope != scopeEntry && !w.reportsRoot(raw) {
+			return
+		}
 		ev, ok := w.translate(raw)
 		switch {
 		case !ok:

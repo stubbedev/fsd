@@ -134,7 +134,11 @@ func (b *windowsBackend) close() error {
 	return nil
 }
 
-func (b *windowsBackend) watch(root watchRoot, prune pruneFunc) error {
+func (b *windowsBackend) watch(roots []watchRoot, prune pruneFunc) error {
+	return watchEach(roots, func(root watchRoot) error { return b.watchRoot(root, prune) })
+}
+
+func (b *windowsBackend) watchRoot(root watchRoot, prune pruneFunc) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
@@ -155,7 +159,7 @@ func (b *windowsBackend) watch(root watchRoot, prune pruneFunc) error {
 }
 
 func (b *windowsBackend) extend(root watchRoot, prune pruneFunc, _ []watchRegion) error {
-	return b.watch(root, prune)
+	return b.watchRoot(root, prune)
 }
 
 func (b *windowsBackend) openLocked(watched watchRoot, prune pruneFunc) error {
@@ -184,7 +188,7 @@ func (b *windowsBackend) openLocked(watched watchRoot, prune pruneFunc) error {
 	}
 	if err := r.read(); err != nil {
 		_ = windows.CloseHandle(handle)
-		return err
+		return fmt.Errorf(errWinRead, root, err)
 	}
 	b.nextKey++
 	b.roots[key] = r
@@ -192,11 +196,13 @@ func (b *windowsBackend) openLocked(watched watchRoot, prune pruneFunc) error {
 	return nil
 }
 
-func (b *windowsBackend) unwatch(root string) {
+func (b *windowsBackend) unwatch(roots []string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if r, ok := b.byPath[root]; ok {
-		b.cancelLocked(r)
+	for _, root := range roots {
+		if r, ok := b.byPath[root]; ok {
+			b.cancelLocked(r)
+		}
 	}
 }
 
@@ -229,18 +235,19 @@ func (r *winRoot) read() error {
 		winNotifyExtended,
 	)
 	if ok == 0 {
-		return r.readError(err)
+		return err
 	}
 	return nil
 }
 
-func (r *winRoot) readError(err error) error {
+func (r *winRoot) readFailed(err error, bt *batch) {
 	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 		if _, statErr := os.Stat(r.path); statErr != nil {
-			return &rootLostError{root: r.path}
+			bt.addRootDeletion(r.path, scopeRootLost)
+			return
 		}
 	}
-	return fmt.Errorf(errWinRead, r.path, err)
+	bt.fail(fmt.Errorf(errWinRead, r.path, err))
 }
 
 func (b *windowsBackend) loop() {
@@ -352,7 +359,11 @@ func (b *windowsBackend) rootCount() int {
 }
 
 func (b *windowsBackend) complete(key uintptr, n uint32, ioErr error) {
-	bt := &b.loopBatch
+	b.collect(key, n, ioErr, &b.loopBatch)
+	b.deliver(&b.loopBatch)
+}
+
+func (b *windowsBackend) collect(key uintptr, n uint32, ioErr error, bt *batch) {
 	b.mu.Lock()
 	r := b.roots[key]
 	if r == nil {
@@ -363,16 +374,16 @@ func (b *windowsBackend) complete(key uintptr, n uint32, ioErr error) {
 		b.releaseLocked(r)
 		b.mu.Unlock()
 		if !r.cancelled {
-			b.reportError(r.readError(ioErr))
+			r.readFailed(ioErr, bt)
 		}
 		return
 	}
+	var readErr error
 	filled := r.buf[:n]
 	r.buf, b.spare = b.spare, r.buf
 	if r.cancelled {
 		b.releaseLocked(r)
-	} else if err := r.read(); err != nil {
-		bt.fail(err)
+	} else if readErr = r.read(); readErr != nil {
 		b.releaseLocked(r)
 	}
 	prune := r.prune
@@ -382,7 +393,9 @@ func (b *windowsBackend) complete(key uintptr, n uint32, ioErr error) {
 	} else {
 		b.parse(r.path, prune, filled, bt)
 	}
-	b.deliver(bt)
+	if readErr != nil {
+		r.readFailed(readErr, bt)
+	}
 }
 
 func (b *windowsBackend) releaseLocked(r *winRoot) {

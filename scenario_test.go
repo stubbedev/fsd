@@ -858,3 +858,28 @@ func TestAnUnreadableDirectoryDoesNotAffectItsSiblings(t *testing.T) {
 		}
 	}
 }
+
+func TestAWatchedRootThatIsMovedAwayIsReportedAsDeleted(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "src")
+	if err := os.Mkdir(src, testDirPerm); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(src, "f")
+	if err := os.WriteFile(file, []byte("1"), testFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	w, err := New(WithPaths(Literal(src) + "/**"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	if isWindows {
+		t.Skip("a Windows handle follows the directory it is open on")
+	}
+	if err := os.Rename(src, filepath.Join(t.TempDir(), "src")); err != nil {
+		t.Fatal(err)
+	}
+	waitForEvent(t, w, testEventTimeout, func(ev Event) bool {
+		return ev.Kind == Delete && ev.IsDir && samePath(ev.Path, src)
+	})
+}

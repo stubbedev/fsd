@@ -329,56 +329,80 @@ func (b *fseventsBackend) copyBatch() {
 	b.records = records
 }
 
-func (b *fseventsBackend) watch(root watchRoot, prune pruneFunc) error {
+func (b *fseventsBackend) watch(roots []watchRoot, prune pruneFunc) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
 		return ErrClosed
 	}
 	old := *b.snapshot.Load()
-	if i := slices.IndexFunc(old, func(r fseventsRoot) bool { return r.path == root.path }); i >= 0 {
-		roots := slices.Clone(old)
-		roots[i].prune = prune
-		b.snapshot.Store(&roots)
+	next := slices.Clone(old)
+	watched := make(map[string]int, len(old)+len(roots))
+	for i, r := range old {
+		watched[r.path] = i
+	}
+	for _, root := range roots {
+		if i, ok := watched[root.path]; ok {
+			next[i].prune = prune
+			continue
+		}
+		added, err := b.resolveRoot(root.path, prune)
+		if err != nil {
+			return fmt.Errorf(errWatchRootMsg, root.path, err)
+		}
+		watched[root.path] = len(next)
+		next = append(next, added)
+	}
+	if len(next) == len(old) {
+		b.snapshot.Store(&next)
 		return nil
 	}
-	resolved, err := filepath.EvalSymlinks(root.path)
-	if err != nil {
-		return fmt.Errorf(errFSEventsResolve, root.path, err)
-	}
-	var fsStat unix.Statfs_t
-	if err := unix.Statfs(resolved, &fsStat); err != nil {
-		return fmt.Errorf(errFSEventsResolve, root.path, err)
-	}
-	startID, _, _ := libcCall(b.lib.currentEventID, 0, 0, 0, 0, 0, 0)
-	added := fseventsRoot{
-		path:     root.path,
-		resolved: resolved,
-		prune:    prune,
-		startID:  uint64(startID),
-		start:    time.Now().UnixNano(),
-		coarse:   unix.ByteSliceToString(fsStat.Fstypename[:]) != fseventsFineFS,
-	}
-	roots := append(slices.Clone(old), added)
-	if err := b.restartLocked(roots); err != nil {
+	if err := b.restartLocked(next); err != nil {
 		return errors.Join(err, b.restartLocked(old))
 	}
 	return nil
 }
 
-func (b *fseventsBackend) extend(root watchRoot, prune pruneFunc, _ []watchRegion) error {
-	return b.watch(root, prune)
+func (b *fseventsBackend) resolveRoot(path string, prune pruneFunc) (fseventsRoot, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return fseventsRoot{}, fmt.Errorf(errFSEventsResolve, path, err)
+	}
+	var fsStat unix.Statfs_t
+	if err := unix.Statfs(resolved, &fsStat); err != nil {
+		return fseventsRoot{}, fmt.Errorf(errFSEventsResolve, path, err)
+	}
+	startID, _, _ := libcCall(b.lib.currentEventID, 0, 0, 0, 0, 0, 0)
+	return fseventsRoot{
+		path:     path,
+		resolved: resolved,
+		prune:    prune,
+		startID:  uint64(startID),
+		start:    time.Now().UnixNano(),
+		coarse:   unix.ByteSliceToString(fsStat.Fstypename[:]) != fseventsFineFS,
+	}, nil
 }
 
-func (b *fseventsBackend) unwatch(root string) {
+func (b *fseventsBackend) extend(root watchRoot, prune pruneFunc, _ []watchRegion) error {
+	return b.watch([]watchRoot{root}, prune)
+}
+
+func (b *fseventsBackend) unwatch(roots []string) {
+	dropped := make(map[string]struct{}, len(roots))
+	for _, root := range roots {
+		dropped[root] = struct{}{}
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	old := *b.snapshot.Load()
-	roots := slices.DeleteFunc(slices.Clone(old), func(r fseventsRoot) bool { return r.path == root })
-	if len(roots) == len(old) {
+	next := slices.DeleteFunc(slices.Clone(old), func(r fseventsRoot) bool {
+		_, drop := dropped[r.path]
+		return drop
+	})
+	if len(next) == len(old) {
 		return
 	}
-	if err := b.restartLocked(roots); err != nil {
+	if err := b.restartLocked(next); err != nil {
 		b.reportError(err)
 	}
 }
@@ -459,12 +483,24 @@ func (b *fseventsBackend) process() {
 				continue
 			}
 			path := joinPath(root.path, rel)
+			if rel == "" && rootGone(path, rec.flags) {
+				bt.addRootDeletion(path, scopeRootGone)
+				continue
+			}
 			b.classify(path, withoutHistory(path, rec.flags, root), root.prune, bt)
 		}
 	}
 	clear(b.records)
 	b.records = b.records[:0]
 	b.deliver(bt)
+}
+
+func rootGone(path string, flags uint32) bool {
+	if flags&(fseventsItemRemoved|fseventsItemRenamed) == 0 {
+		return false
+	}
+	_, err := os.Lstat(path)
+	return errors.Is(err, os.ErrNotExist)
 }
 
 func withoutHistory(path string, flags uint32, root *fseventsRoot) uint32 {

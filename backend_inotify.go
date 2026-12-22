@@ -333,7 +333,11 @@ func (b *inotifyBackend) adoptTreeLocked(dir string) {
 	}
 }
 
-func (b *inotifyBackend) watch(root watchRoot, prune pruneFunc) error {
+func (b *inotifyBackend) watch(roots []watchRoot, prune pruneFunc) error {
+	return watchEach(roots, func(root watchRoot) error { return b.watchRoot(root, prune) })
+}
+
+func (b *inotifyBackend) watchRoot(root watchRoot, prune pruneFunc) error {
 	var bt batch
 	b.mu.Lock()
 	if b.closed {
@@ -413,11 +417,13 @@ func ignoreGone(err error) error {
 	return err
 }
 
-func (b *inotifyBackend) unwatch(root string) {
+func (b *inotifyBackend) unwatch(roots []string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.releaseRootLocked(root)
-	delete(b.roots, root)
+	for _, root := range roots {
+		b.releaseRootLocked(root)
+		delete(b.roots, root)
+	}
 }
 
 func (b *inotifyBackend) syncRootLocked(root string, entry rootEntry, bt *batch) error {
@@ -704,7 +710,7 @@ func (b *inotifyBackend) removeTreeLocked(dir string) {
 func (b *inotifyBackend) loseRootLocked(path string) {
 	if _, ok := b.roots[path]; ok {
 		delete(b.roots, path)
-		b.loopBatch.fail(&rootLostError{root: path})
+		b.loopBatch.addRootDeletion(path, scopeRootLost)
 	}
 }
 

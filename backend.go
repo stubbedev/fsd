@@ -1,17 +1,24 @@
 package fsd
 
-import "fmt"
-
 const (
 	defaultErrorBuffer = 64
 	backendEventBuffer = 64
-	errRootLostMsg     = "fsd: watched directory %q is gone"
+	errWatchRootMsg    = "watch %q: %w"
+)
+
+type eventScope uint8
+
+const (
+	scopeEntry eventScope = iota
+	scopeRootGone
+	scopeRootLost
 )
 
 type rawEvent struct {
 	path  string
 	kind  EventKind
 	isDir bool
+	scope eventScope
 }
 
 type pruneFunc func(dir string) bool
@@ -39,9 +46,9 @@ type watchRegion struct {
 }
 
 type backend interface {
-	watch(root watchRoot, prune pruneFunc) error
+	watch(roots []watchRoot, prune pruneFunc) error
 	extend(root watchRoot, prune pruneFunc, regions []watchRegion) error
-	unwatch(root string)
+	unwatch(roots []string)
 	flush() error
 	events() <-chan rawEvent
 	errors() <-chan error
@@ -60,15 +67,13 @@ func (bt *batch) add(path string, kind EventKind, isDir bool) {
 	}
 }
 
+func (bt *batch) addRootDeletion(root string, scope eventScope) {
+	bt.events = append(bt.events, rawEvent{path: root, kind: Delete, isDir: true, scope: scope})
+}
+
 func (bt *batch) fail(err error) {
 	bt.errs = append(bt.errs, err)
 }
-
-type rootLostError struct {
-	root string
-}
-
-func (e *rootLostError) Error() string { return fmt.Sprintf(errRootLostMsg, e.root) }
 
 type sink struct {
 	out  chan rawEvent

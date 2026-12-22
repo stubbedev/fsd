@@ -320,7 +320,11 @@ func (b *kqueueBackend) wakeLoopLocked() {
 	}
 }
 
-func (b *kqueueBackend) watch(root watchRoot, prune pruneFunc) error {
+func (b *kqueueBackend) watch(roots []watchRoot, prune pruneFunc) error {
+	return watchEach(roots, func(root watchRoot) error { return b.watchRoot(root, prune) })
+}
+
+func (b *kqueueBackend) watchRoot(root watchRoot, prune pruneFunc) error {
 	var bt batch
 	b.mu.Lock()
 	if b.closed {
@@ -416,11 +420,13 @@ func (b *kqueueBackend) extendLocked(regions []watchRegion, kw kqueueWalk) error
 	return nil
 }
 
-func (b *kqueueBackend) unwatch(root string) {
+func (b *kqueueBackend) unwatch(roots []string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.releaseRootLocked(root)
-	delete(b.roots, root)
+	for _, root := range roots {
+		b.releaseRootLocked(root)
+		delete(b.roots, root)
+	}
 	b.wakeLoopLocked()
 }
 
@@ -644,7 +650,7 @@ func (b *kqueueBackend) dirGoneLocked(node *kqueueNode, bt *batch) {
 	if _, isRoot := b.roots[path]; isRoot {
 		b.deleteTreeLocked(path, true, bt)
 		delete(b.roots, path)
-		bt.fail(&rootLostError{root: path})
+		bt.addRootDeletion(path, scopeRootLost)
 		return
 	}
 	var st unix.Stat_t

@@ -40,17 +40,19 @@ func newFakeBackend() *fakeBackend {
 	}
 }
 
-func (f *fakeBackend) watch(root watchRoot, prune pruneFunc) error {
+func (f *fakeBackend) watch(roots []watchRoot, prune pruneFunc) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.closedFlag {
 		return ErrClosed
 	}
-	if err := f.watchErrs[root.path]; err != nil {
-		return err
+	for _, root := range roots {
+		if err := f.watchErrs[root.path]; err != nil {
+			return err
+		}
+		f.full++
+		f.watched[root.path] = prune
 	}
-	f.full++
-	f.watched[root.path] = prune
 	return nil
 }
 
@@ -73,10 +75,12 @@ func (f *fakeBackend) fullWatches() int {
 	return f.full
 }
 
-func (f *fakeBackend) unwatch(root string) {
+func (f *fakeBackend) unwatch(roots []string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	delete(f.watched, root)
+	for _, root := range roots {
+		delete(f.watched, root)
+	}
 }
 
 func (f *fakeBackend) events() <-chan rawEvent { return f.eventsCh }
