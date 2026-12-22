@@ -124,7 +124,7 @@ goroutine that reads `Events()`.
 | `WithExclude(patterns...)` | Drop events matching any pattern |
 | `WithKinds(kinds...)` | Keep only the listed event kinds |
 | `WithFilter(fn)` | Custom predicate applied after pattern and kind filters |
-| `WithDebounce(d)` | Coalesce repeated events of the same kind and path within `d` |
+| `WithDebounce(d)` | Hold an event back until its kind and path have been quiet for `d`, and deliver only the last one |
 | `WithInitialEvents()` | Emit `Create` events for paths that already match when registered |
 | `WithBuffer(n)` | Events queued for a busy consumer before `ErrOverflow` (default 16384) |
 | `WithFlushOnly()` | Read changes from the OS only inside `Flush`; `Events()` stays empty |

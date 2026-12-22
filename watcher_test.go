@@ -549,3 +549,45 @@ func TestFlushReportsAnOverflowItCaused(t *testing.T) {
 		t.Fatal("the overflow was not reported by the time flush returned")
 	}
 }
+
+func TestDebounceKeepsTheOrderOfWhatHappenedLast(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	fb := newFakeBackend()
+	w := newFakeWatcher(t, base, fb, WithPaths("**"), WithDebounce(fakeDebounce))
+	path := filepath.Join(base, "replaced")
+	for _, kind := range []EventKind{Create, Modify, Delete, Create} {
+		fb.push(t, kind, path, false)
+	}
+	for _, want := range []EventKind{Modify, Delete, Create} {
+		if ev := waitEvent(t, w, fakeEventTimeout); ev.Kind != want {
+			t.Fatalf("event = %s, want %s", ev.Kind, want)
+		}
+	}
+	assertNoEvent(t, w, fakeQuietTime)
+}
+
+func TestDebounceOfABusyPathDoesNotHoldBackAQuietOne(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	fb := newFakeBackend()
+	w := newFakeWatcher(t, base, fb, WithPaths("**"), WithDebounce(fakeDebounce))
+	quiet := filepath.Join(base, "quiet")
+	busy := filepath.Join(base, "busy")
+	fb.push(t, Modify, quiet, false)
+	writes := time.NewTicker(fakeDebounce / 8)
+	defer writes.Stop()
+	deadline := time.After(fakeEventTimeout)
+	for {
+		select {
+		case ev := <-w.Events():
+			if ev.Path == quiet {
+				return
+			}
+		case <-writes.C:
+			fb.push(t, Modify, busy, false)
+		case <-deadline:
+			t.Fatal("the quiet path was held back while another path was busy")
+		}
+	}
+}

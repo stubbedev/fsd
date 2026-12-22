@@ -424,38 +424,88 @@ type pendingKey struct {
 	kind EventKind
 }
 
+func pendingKeyOf(ev Event) pendingKey { return pendingKey{path: ev.Path, kind: ev.Kind} }
+
 type coalescer struct {
-	debounce time.Duration
-	index    map[pendingKey]int
-	entries  []Event
-	timer    *time.Timer
-	timerC   <-chan time.Time
+	quiet   time.Duration
+	limit   int
+	latest  map[pendingKey]int
+	entries []Event
+	head    int
+	timer   *time.Timer
+	timerC  <-chan time.Time
 }
 
-func (c *coalescer) add(ev Event, limit int) bool {
-	key := pendingKey{path: ev.Path, kind: ev.Kind}
-	if idx, ok := c.index[key]; ok {
-		c.entries[idx] = ev
-	} else {
-		if len(c.entries) >= limit {
-			return false
-		}
-		c.index[key] = len(c.entries)
-		c.entries = append(c.entries, ev)
+func (c *coalescer) add(ev Event) bool {
+	key := pendingKeyOf(ev)
+	if _, repeated := c.latest[key]; !repeated && len(c.latest) >= c.limit {
+		return false
 	}
-	if c.timer == nil {
-		c.timer = time.NewTimer(c.debounce)
-	} else {
-		c.timer.Reset(c.debounce)
+	if len(c.entries) == cap(c.entries) && len(c.latest) <= len(c.entries)/2 {
+		c.compact()
 	}
-	c.timerC = c.timer.C
+	c.latest[key] = len(c.entries)
+	c.entries = append(c.entries, ev)
+	if c.timerC == nil {
+		c.arm(c.quiet)
+	}
 	return true
 }
 
-func (c *coalescer) reset() {
-	clear(c.index)
+func (c *coalescer) superseded(i int) bool { return c.latest[pendingKeyOf(c.entries[i])] != i }
+
+func (c *coalescer) compact() {
+	kept := 0
+	for i := c.head; i < len(c.entries); i++ {
+		if c.superseded(i) {
+			continue
+		}
+		c.entries[kept] = c.entries[i]
+		c.latest[pendingKeyOf(c.entries[kept])] = kept
+		kept++
+	}
+	clear(c.entries[kept:])
+	c.entries = c.entries[:kept]
+	c.head = 0
+}
+
+func (c *coalescer) arm(d time.Duration) {
+	if c.timer == nil {
+		c.timer = time.NewTimer(d)
+	} else {
+		c.timer.Reset(d)
+	}
+	c.timerC = c.timer.C
+}
+
+func (c *coalescer) release(now time.Time, emit func(Event)) {
+	c.timerC = nil
+	for ; c.head < len(c.entries); c.head++ {
+		ev := c.entries[c.head]
+		if !c.superseded(c.head) {
+			if wait := c.quiet - now.Sub(ev.Time); wait > 0 {
+				c.arm(wait)
+				return
+			}
+			delete(c.latest, pendingKeyOf(ev))
+			emit(ev)
+		}
+		c.entries[c.head] = Event{}
+	}
+	c.entries = c.entries[:0]
+	c.head = 0
+}
+
+func (c *coalescer) releaseAll(emit func(Event)) {
+	for i := c.head; i < len(c.entries); i++ {
+		if !c.superseded(i) {
+			emit(c.entries[i])
+		}
+	}
+	clear(c.latest)
 	clear(c.entries)
 	c.entries = c.entries[:0]
+	c.head = 0
 	c.timerC = nil
 }
 
@@ -493,7 +543,7 @@ func (q *eventQueue) pop() {
 func (w *Watcher) pump() {
 	eventsCh := w.be.events()
 	errorsCh := w.be.errors()
-	c := &coalescer{debounce: w.debounce, index: make(map[pendingKey]int)}
+	c := &coalescer{quiet: w.debounce, limit: w.limit, latest: make(map[pendingKey]int)}
 	deliver, held := w.out, w.limit-cap(w.out)
 	if w.onFlush {
 		deliver, held = nil, w.limit
@@ -525,7 +575,7 @@ func (w *Watcher) pump() {
 		switch {
 		case !ok:
 		case w.debounce > 0:
-			if !c.add(ev, w.limit) {
+			if !c.add(ev) {
 				overflowed = true
 			}
 		default:
@@ -575,10 +625,7 @@ func (w *Watcher) pump() {
 		case raw := <-w.inject:
 			handle(raw)
 		case <-c.timerC:
-			for _, ev := range c.entries {
-				enqueue(ev)
-			}
-			c.reset()
+			c.release(time.Now(), enqueue)
 		case pending := <-w.flushReq:
 			for drained := false; !drained; {
 				select {
@@ -600,10 +647,7 @@ func (w *Watcher) pump() {
 					drained = true
 				}
 			}
-			for _, ev := range c.entries {
-				enqueue(ev)
-			}
-			c.reset()
+			c.releaseAll(enqueue)
 			for collected := false; !collected; {
 				select {
 				case ev := <-w.out:
