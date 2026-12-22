@@ -20,6 +20,8 @@ const (
 	ancestorFileName = "a.nix"
 )
 
+const windowsHandleFollows = "a Windows handle follows the directory it is open on, and nothing reports the move"
+
 func within(t *testing.T, what string, fn func()) {
 	t.Helper()
 	done := make(chan struct{})
@@ -734,19 +736,23 @@ func TestADirectoryWatchedUnderTwoPathsReportsBoth(t *testing.T) {
 }
 
 func TestAWatchedRootThatIsRemovedAndRecreatedKeepsReporting(t *testing.T) {
+	const movedAway = "root moved away"
 	tests := []struct {
 		name   string
 		remove func(base, outside string) error
 	}{
 		{name: "root", remove: func(base, _ string) error { return os.RemoveAll(filepath.Join(base, "a", "src")) }},
 		{name: "parent of the root", remove: func(base, _ string) error { return os.RemoveAll(filepath.Join(base, "a")) }},
-		{name: "root moved away", remove: func(base, outside string) error {
+		{name: movedAway, remove: func(base, outside string) error {
 			return os.Rename(filepath.Join(base, "a", "src"), filepath.Join(outside, "src"))
 		}},
 	}
 	for _, tc := range tests {
 		for _, pause := range []time.Duration{0, testQuietTime} {
 			t.Run(tc.name+" after "+pause.String(), func(t *testing.T) {
+				if isWindows && tc.name == movedAway {
+					t.Skip(windowsHandleFollows)
+				}
 				base, outside := t.TempDir(), t.TempDir()
 				src := filepath.Join(base, "a", "src")
 				if err := os.MkdirAll(src, testDirPerm); err != nil {
@@ -874,7 +880,7 @@ func TestAWatchedRootThatIsMovedAwayIsReportedAsDeleted(t *testing.T) {
 	}
 	defer func() { _ = w.Close() }()
 	if isWindows {
-		t.Skip("a Windows handle follows the directory it is open on")
+		t.Skip(windowsHandleFollows)
 	}
 	if err := os.Rename(src, filepath.Join(t.TempDir(), "src")); err != nil {
 		t.Fatal(err)

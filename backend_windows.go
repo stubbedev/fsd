@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"os"
 	"sync"
 	"syscall"
 	"unicode/utf16"
@@ -242,10 +241,8 @@ func (r *winRoot) read() error {
 
 func (r *winRoot) readFailed(err error, bt *batch) {
 	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-		if _, statErr := os.Stat(r.path); statErr != nil {
-			bt.addRootDeletion(r.path, scopeRootLost)
-			return
-		}
+		bt.addRootDeletion(r.path, scopeRootLost)
+		return
 	}
 	bt.fail(fmt.Errorf(errWinRead, r.path, err))
 }
