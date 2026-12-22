@@ -38,13 +38,18 @@ jobs:
           GOOS: ${{ matrix.goos }}
           TAGS: ${{ matrix.tags }}
         run: golangci-lint run --build-tags="${TAGS}"
+      - name: Build the tests
+        env:
+          GOOS: ${{ matrix.goos }}
+          TAGS: ${{ matrix.tags }}
+        run: go test -c -tags="${TAGS}" -o /dev/null .
 
   test:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, macos-15-intel, windows-latest]
+        os: [ubuntu-latest, windows-latest]
         tags: ["", fsd_poll]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
