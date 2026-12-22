@@ -686,3 +686,49 @@ func TestClosingReportsNoError(t *testing.T) {
 		}
 	}
 }
+
+func TestADirectoryWatchedUnderTwoPathsReportsBoth(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "real")
+	if err := os.Mkdir(dir, testDirPerm); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	direct, linked := Literal(dir)+"/**", Literal(link)+"/**"
+	w, err := New(WithPaths(direct, linked))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	expect := func(name string, dirs ...string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("1"), testFilePerm); err != nil {
+			t.Fatal(err)
+		}
+		missing := make(map[string]bool)
+		for _, d := range dirs {
+			missing[filepath.Join(d, name)] = true
+		}
+		waitForEvent(t, w, testEventTimeout, func(ev Event) bool {
+			if ev.Kind == Create {
+				delete(missing, ev.Path)
+			}
+			return len(missing) == 0
+		})
+	}
+	expect("both", dir, link)
+	if err := w.Remove(linked); err != nil {
+		t.Fatal(err)
+	}
+	expect("direct", dir)
+	if err := w.Add(linked); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Remove(direct); err != nil {
+		t.Fatal(err)
+	}
+	expect("linked", link)
+}

@@ -451,11 +451,15 @@ func (b *fseventsBackend) process() {
 			bt.fail(ErrOverflow)
 			continue
 		}
-		path, root, ok := translate(roots, rec.path)
-		if !ok || rec.id <= root.startID {
-			continue
+		for i := range roots {
+			root := &roots[i]
+			rel, ok := relUnder(root.resolved, rec.path, pathSep)
+			if !ok || rec.id <= root.startID {
+				continue
+			}
+			path := joinPath(root.path, rel)
+			b.classify(path, withoutHistory(path, rec.flags, root), root.prune, bt)
 		}
-		b.classify(path, withoutHistory(path, rec.flags, root), root.prune, bt)
 	}
 	clear(b.records)
 	b.records = b.records[:0]
@@ -487,26 +491,6 @@ func (r *fseventsRoot) predates(changed int64) bool {
 		return changed/int64(time.Second) < r.start/int64(time.Second)
 	}
 	return changed < r.start
-}
-
-func translate(roots []fseventsRoot, reported string) (string, *fseventsRoot, bool) {
-	var owner *fseventsRoot
-	var ownerRel string
-	for i := range roots {
-		r := &roots[i]
-		rel, ok := relUnder(r.resolved, reported, pathSep)
-		if ok && (owner == nil || len(r.resolved) > len(owner.resolved)) {
-			owner, ownerRel = r, rel
-		}
-	}
-	switch {
-	case owner == nil:
-		return "", nil, false
-	case ownerRel == "":
-		return owner.path, owner, true
-	default:
-		return owner.path + string(pathSep) + ownerRel, owner, true
-	}
 }
 
 func (b *fseventsBackend) classify(path string, f uint32, prune pruneFunc, bt *batch) {

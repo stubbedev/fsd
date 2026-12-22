@@ -3,6 +3,8 @@
 package fsd
 
 import (
+	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -175,5 +177,61 @@ func TestLinuxAMissingLiteralPathWatchesOnlyWhatItBecomes(t *testing.T) {
 	sw, ok := watchOf(b, sub)
 	if !ok || sw.file || sw.mask&unix.IN_ONLYDIR == 0 {
 		t.Fatalf("the created literal directory is watched as %+v, want a directory watch", sw)
+	}
+}
+
+func overflowed() []byte {
+	event := make([]byte, inotifyEventHdrSize)
+	unknown := int32(-1)
+	binary.NativeEndian.PutUint32(event, uint32(unknown))
+	binary.NativeEndian.PutUint32(event[inotifyUint32Size:], unix.IN_Q_OVERFLOW)
+	return event
+}
+
+func TestLinuxAnOverflowRearmsDirectoriesReplacedMeanwhile(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(sub, moved string) (string, error)
+	}{
+		{name: "recreated", change: func(sub, _ string) (string, error) {
+			return sub, errors.Join(os.Remove(sub), os.Mkdir(sub, testDirPerm))
+		}},
+		{name: "renamed", change: func(sub, moved string) (string, error) {
+			return moved, os.Rename(sub, moved)
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			sub := filepath.Join(dir, "sub")
+			if err := os.Mkdir(sub, testDirPerm); err != nil {
+				t.Fatal(err)
+			}
+			w, err := New(WithPaths(Literal(dir)+"/**"), WithFlushOnly())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = w.Close() }()
+			b := inotifyOf(t, w)
+			now, err := tc.change(sub, filepath.Join(dir, "moved"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := unix.Read(b.fd, b.readBuf); err != nil {
+				t.Fatal(err)
+			}
+			b.process(overflowed())
+			file := filepath.Join(now, "f")
+			if err := os.WriteFile(file, nil, testFilePerm); err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			if err := w.Flush(func(ev Event) { found = found || ev.Kind == Create && ev.Path == file }); err != nil {
+				t.Fatal(err)
+			}
+			if !found {
+				t.Fatalf("%s lost its watch across the overflow", now)
+			}
+		})
 	}
 }

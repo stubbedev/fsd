@@ -29,6 +29,7 @@ const (
 	inotifyFileMask      = unix.IN_MODIFY
 	inotifyEventHdrSize  = 16
 	inotifyUint32Size    = 4
+	inotifyEventMaxSize  = inotifyEventHdrSize + unix.NAME_MAX + 1
 	inotifyReadBufSize   = 64 * 1024
 	inotifyPathBufSize   = 256
 	inotifyFileName      = "inotify"
@@ -62,6 +63,7 @@ type inotifyBackend struct {
 	hints      kernelHints
 	mu         sync.Mutex
 	wdToPath   map[int32]inotifyTarget
+	aliases    map[int32][]string
 	pathToWd   map[string]inotifyWatch
 	gen        uint64
 	roots      rootSet
@@ -114,6 +116,7 @@ func newBackend(hints kernelHints) (backend, error) {
 		conn:       conn,
 		readBuf:    make([]byte, inotifyReadBufSize),
 		wdToPath:   make(map[int32]inotifyTarget),
+		aliases:    make(map[int32][]string),
 		pathToWd:   make(map[string]inotifyWatch),
 		roots:      make(rootSet),
 		pathBuf:    make([]byte, 0, inotifyPathBufSize),
@@ -146,37 +149,42 @@ func (b *inotifyBackend) close() error {
 func (b *inotifyBackend) loop() {
 	defer close(b.out)
 	defer close(b.errs)
-	for {
-		if err := b.conn.Read(b.readOnce); err != nil {
-			select {
-			case <-b.done:
-			default:
-				b.reportError(fmt.Errorf(errInotifyRead, err))
-			}
-			return
+	if err := b.conn.Read(b.readOnce); err != nil {
+		select {
+		case <-b.done:
+		default:
+			b.reportError(fmt.Errorf(errInotifyRead, err))
 		}
-		if b.loopErr != nil {
-			if !errors.Is(b.loopErr, ErrClosed) {
-				b.reportError(b.loopErr)
-			}
-			return
-		}
+		return
+	}
+	if !errors.Is(b.loopErr, ErrClosed) {
+		b.reportError(b.loopErr)
 	}
 }
 
 func (b *inotifyBackend) readAvailable(fd uintptr) bool {
 	b.readMu.Lock()
 	defer b.readMu.Unlock()
-	n, err := b.readLocked(fd)
-	switch {
-	case errors.Is(err, unix.EAGAIN):
-		return false
-	case err != nil:
-		b.loopErr = err
-	case !b.process(b.readBuf[:n]):
-		b.loopErr = ErrClosed
+	b.loopErr = b.readUntilEmptyLocked(fd)
+	return b.loopErr != nil
+}
+
+func (b *inotifyBackend) readUntilEmptyLocked(fd uintptr) error {
+	for {
+		n, err := b.readLocked(fd)
+		if errors.Is(err, unix.EAGAIN) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !b.process(b.readBuf[:n]) {
+			return ErrClosed
+		}
+		if len(b.readBuf)-n >= inotifyEventMaxSize {
+			return nil
+		}
 	}
-	return true
 }
 
 func (b *inotifyBackend) readLocked(fd uintptr) (int, error) {
@@ -203,20 +211,7 @@ func (b *inotifyBackend) flush() error {
 }
 
 func (b *inotifyBackend) drainAvailable(fd uintptr) {
-	for {
-		n, err := b.readLocked(fd)
-		if errors.Is(err, unix.EAGAIN) {
-			return
-		}
-		if err != nil {
-			b.flushErr = err
-			return
-		}
-		if !b.process(b.readBuf[:n]) {
-			b.flushErr = ErrClosed
-			return
-		}
-	}
+	b.flushErr = b.readUntilEmptyLocked(fd)
 }
 
 func (b *inotifyBackend) process(buf []byte) bool {
@@ -237,63 +232,90 @@ func (b *inotifyBackend) process(buf []byte) bool {
 		off += nameLen
 		if mask&unix.IN_Q_OVERFLOW != 0 {
 			bt.fail(ErrOverflow)
-			b.resyncLocked(bt)
+			b.rearmLocked(bt)
 			continue
 		}
 		watched, ok := b.wdToPath[wd]
 		if !ok {
 			continue
 		}
-		dirPath := watched.path
-		if watched.file {
-			switch {
-			case mask&unix.IN_IGNORED != 0:
-				b.forgetLocked(dirPath, wd)
-			case mask&unix.IN_MODIFY != 0:
-				bt.add(dirPath, Modify, false)
+		aliases := slices.Clone(b.aliases[wd])
+		if mask&unix.IN_IGNORED != 0 {
+			b.unbindLocked(watched.path, wd)
+			for _, path := range aliases {
+				b.unbindLocked(path, wd)
 			}
 			continue
 		}
-		isDir := mask&unix.IN_ISDIR != 0
-		switch {
-		case mask&unix.IN_IGNORED != 0:
-			b.forgetLocked(dirPath, wd)
-		case mask&(unix.IN_CREATE|unix.IN_MOVED_TO) != 0:
-			target := b.joinPathLocked(dirPath, name)
-			bt.add(target, Create, isDir)
-			switch {
-			case isDir:
-				b.adoptTreeLocked(target)
-			case b.pathToWd[dirPath].mask&unix.IN_MODIFY == 0 && b.hints.watchesFile(target):
-				if w, stale := b.pathToWd[target]; stale && w.file {
-					b.rmWatchLocked(target, w.wd)
-				}
-				if err := b.addFileWatchLocked(target); err != nil {
-					bt.fail(err)
-				}
-			}
-		case mask&unix.IN_DELETE != 0:
-			target := b.joinPathLocked(dirPath, name)
-			bt.add(target, Delete, isDir)
-			if w, watched := b.pathToWd[target]; isDir && watched {
-				b.forgetLocked(target, w.wd)
-			}
-		case mask&unix.IN_MOVED_FROM != 0:
-			target := b.joinPathLocked(dirPath, name)
-			bt.add(target, Delete, isDir)
-			if isDir {
-				b.removeTreeLocked(target)
-			}
-		case mask&unix.IN_MODIFY != 0:
-			if !isDir {
-				bt.add(b.joinPathLocked(dirPath, name), Modify, false)
-			}
-		case mask&unix.IN_MOVE_SELF != 0:
-			b.removeTreeLocked(dirPath)
+		b.handleLocked(watched, wd, mask, name)
+		for _, path := range aliases {
+			b.handleLocked(inotifyTarget{path: path, file: watched.file}, wd, mask, name)
 		}
 	}
 	b.mu.Unlock()
 	return b.deliver(bt)
+}
+
+func (b *inotifyBackend) handleLocked(watched inotifyTarget, wd int32, mask uint32, name []byte) {
+	bt := &b.loopBatch
+	dirPath := watched.path
+	if watched.file {
+		if mask&unix.IN_MODIFY != 0 {
+			bt.add(dirPath, Modify, false)
+		}
+		return
+	}
+	isDir := mask&unix.IN_ISDIR != 0
+	switch {
+	case mask&(unix.IN_CREATE|unix.IN_MOVED_TO) != 0:
+		target := b.joinPathLocked(dirPath, name)
+		bt.add(target, Create, isDir)
+		switch {
+		case isDir:
+			b.adoptTreeLocked(target)
+		case b.pathToWd[dirPath].mask&unix.IN_MODIFY == 0 && b.hints.watchesFile(target):
+			if w, stale := b.pathToWd[target]; stale && w.file {
+				b.rmWatchLocked(target, w.wd)
+			}
+			if err := b.addFileWatchLocked(target); err != nil {
+				bt.fail(err)
+			}
+		}
+	case mask&unix.IN_DELETE != 0:
+		target := b.joinPathLocked(dirPath, name)
+		bt.add(target, Delete, isDir)
+		if w, watched := b.pathToWd[target]; isDir && watched {
+			b.unbindLocked(target, w.wd)
+		}
+	case mask&unix.IN_MOVED_FROM != 0:
+		target := b.joinPathLocked(dirPath, name)
+		bt.add(target, Delete, isDir)
+		if isDir {
+			b.removeTreeLocked(target)
+		}
+	case mask&unix.IN_MODIFY != 0:
+		if !isDir {
+			bt.add(b.joinPathLocked(dirPath, name), Modify, false)
+		}
+	case mask&unix.IN_MOVE_SELF != 0:
+		if !b.stillAtLocked(dirPath, wd) {
+			b.removeTreeLocked(dirPath)
+		}
+	}
+}
+
+func (b *inotifyBackend) stillAtLocked(path string, wd int32) bool {
+	found, err := unix.InotifyAddWatch(b.fd, path, inotifyDirMask|unix.IN_MASK_ADD)
+	if err != nil {
+		return false
+	}
+	if int32(found) == wd { //nolint:gosec // inotify watch descriptors fit in int32
+		return true
+	}
+	if _, bound := b.wdToPath[int32(found)]; !bound { //nolint:gosec // inotify watch descriptors fit in int32
+		_, _ = unix.InotifyRmWatch(b.fd, uint32(found)) //nolint:gosec // inotify watch descriptors fit in uint32
+	}
+	return false
 }
 
 func (b *inotifyBackend) adoptTreeLocked(dir string) {
@@ -413,10 +435,19 @@ func (b *inotifyBackend) syncRootLocked(root string, entry rootEntry, bt *batch)
 	return nil
 }
 
-func (b *inotifyBackend) resyncLocked(bt *batch) {
+func (b *inotifyBackend) rearmLocked(bt *batch) {
+	before := b.wdToPath
+	b.wdToPath = make(map[int32]inotifyTarget, len(before))
+	b.pathToWd = make(map[string]inotifyWatch, len(b.pathToWd))
+	clear(b.aliases)
 	for root, entry := range b.roots {
 		if err := b.syncRootLocked(root, entry, bt); err != nil && !errors.Is(err, unix.ENOENT) {
 			bt.fail(err)
+		}
+	}
+	for wd := range before {
+		if _, kept := b.wdToPath[wd]; !kept {
+			_, _ = unix.InotifyRmWatch(b.fd, uint32(wd)) //nolint:gosec // inotify watch descriptors fit in uint32
 		}
 	}
 }
@@ -450,26 +481,18 @@ func (b *inotifyBackend) ensureWatchLocked(dir string) error {
 
 func (b *inotifyBackend) addWatchLocked(dir string) error {
 	mask := b.dirMask(dir)
-	if w, exists := b.pathToWd[dir]; !exists || w.file || w.mask != mask {
-		w = inotifyWatch{}
-		wd, err := unix.InotifyAddWatch(b.fd, dir, mask)
-		if gone(err) {
+	w, exists := b.pathToWd[dir]
+	if !exists || w.file || w.mask != mask {
+		if err := b.bindLocked(inotifyTarget{path: dir}, mask); err != nil {
 			return err
 		}
-		if err != nil {
-			return fmt.Errorf(errInotifyAddWatch, dir, err)
-		}
-		b.wdToPath[int32(wd)] = inotifyTarget{path: dir} //nolint:gosec // inotify watch descriptors fit in int32
-		w.wd = int32(wd)                                 //nolint:gosec // inotify watch descriptors fit in int32
-		w.mask = mask
+	} else {
+		w.gen = b.gen
 		b.pathToWd[dir] = w
 	}
-	w := b.pathToWd[dir]
-	w.gen = b.gen
-	b.pathToWd[dir] = w
 	var err error
 	b.hints.eachLiteralFile(dir, func(name string) {
-		path := dir + string(pathSep) + name
+		path := joinPath(dir, name)
 		if mask&unix.IN_MODIFY != 0 {
 			if fw, ok := b.pathToWd[path]; ok && fw.file {
 				b.rmWatchLocked(path, fw.wd)
@@ -500,15 +523,40 @@ func (b *inotifyBackend) addFileWatchLocked(path string) error {
 	if st.Mode&unix.S_IFMT == unix.S_IFDIR {
 		return nil
 	}
-	wd, err := unix.InotifyAddWatch(b.fd, path, inotifyFileMask)
+	return ignoreGone(b.bindLocked(inotifyTarget{path: path, file: true}, inotifyFileMask))
+}
+
+func (b *inotifyBackend) bindLocked(target inotifyTarget, mask uint32) error {
+	added, err := unix.InotifyAddWatch(b.fd, target.path, mask)
 	if gone(err) {
-		return nil
+		return err
 	}
 	if err != nil {
-		return fmt.Errorf(errInotifyAddWatch, path, err)
+		return fmt.Errorf(errInotifyAddWatch, target.path, err)
 	}
-	b.wdToPath[int32(wd)] = inotifyTarget{path: path, file: true}                                 //nolint:gosec // inotify watch descriptors fit in int32
-	b.pathToWd[path] = inotifyWatch{wd: int32(wd), gen: b.gen, mask: inotifyFileMask, file: true} //nolint:gosec // inotify watch descriptors fit in int32
+	wd := int32(added) //nolint:gosec // inotify watch descriptors fit in int32
+	if old, bound := b.pathToWd[target.path]; bound && old.wd != wd {
+		b.rmWatchLocked(target.path, old.wd)
+	}
+	b.pathToWd[target.path] = inotifyWatch{wd: wd, gen: b.gen, mask: mask, file: target.file}
+	held, shared := b.wdToPath[wd]
+	if !shared || held.path == target.path && len(b.aliases[wd]) == 0 {
+		b.wdToPath[wd] = target
+		return nil
+	}
+	if held.path != target.path && !slices.Contains(b.aliases[wd], target.path) {
+		b.aliases[wd] = append(b.aliases[wd], target.path)
+	}
+	wanted := b.pathToWd[held.path].mask
+	for _, path := range b.aliases[wd] {
+		wanted |= b.pathToWd[path].mask
+	}
+	if wanted == mask {
+		return nil
+	}
+	if _, err := unix.InotifyAddWatch(b.fd, target.path, wanted); err != nil {
+		return fmt.Errorf(errInotifyAddWatch, target.path, err)
+	}
 	return nil
 }
 
@@ -600,13 +648,29 @@ func isDotEntry(name []byte) bool {
 	return string(name) == currentDirSeg || string(name) == parentDirSeg
 }
 
-func (b *inotifyBackend) forgetLocked(path string, wd int32) {
+func (b *inotifyBackend) unbindLocked(path string, wd int32) (last bool) {
 	if w, ok := b.pathToWd[path]; ok && w.wd == wd {
 		delete(b.pathToWd, path)
 	}
-	if b.wdToPath[wd].path == path {
-		delete(b.wdToPath, wd)
+	aliases := b.aliases[wd]
+	if held := b.wdToPath[wd]; held.path == path {
+		if len(aliases) == 0 {
+			delete(b.wdToPath, wd)
+			return true
+		}
+		held.path = aliases[0]
+		b.wdToPath[wd] = held
+		path = held.path
 	}
+	if len(aliases) == 0 {
+		return false
+	}
+	if aliases = slices.DeleteFunc(aliases, func(alias string) bool { return alias == path }); len(aliases) == 0 {
+		delete(b.aliases, wd)
+	} else {
+		b.aliases[wd] = aliases
+	}
+	return false
 }
 
 func (b *inotifyBackend) removeTreeLocked(dir string) {
@@ -634,7 +698,7 @@ func (b *inotifyBackend) sweepLocked(root string) {
 }
 
 func (b *inotifyBackend) rmWatchLocked(path string, wd int32) {
-	_, _ = unix.InotifyRmWatch(b.fd, uint32(wd)) //nolint:gosec // inotify watch descriptors fit in uint32
-	delete(b.pathToWd, path)
-	delete(b.wdToPath, wd)
+	if b.unbindLocked(path, wd) {
+		_, _ = unix.InotifyRmWatch(b.fd, uint32(wd)) //nolint:gosec // inotify watch descriptors fit in uint32
+	}
 }
