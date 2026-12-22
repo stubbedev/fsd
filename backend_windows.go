@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -23,6 +24,7 @@ const (
 	winOpenFlags         = windows.FILE_FLAG_BACKUP_SEMANTICS | windows.FILE_FLAG_OVERLAPPED
 	winReadBufSize       = 64 * 1024
 	winPathScratchSize   = 512
+	winPortConcurrency   = math.MaxInt32
 	winQuitKey           = 0
 	winFlushKey          = 1
 	winFirstRootKey      = 2
@@ -89,7 +91,7 @@ func newBackend(hints kernelHints) (backend, error) {
 	if err := procReadDirectoryChangesExW.Find(); err != nil {
 		return nil, err
 	}
-	port, err := windows.CreateIoCompletionPort(windows.InvalidHandle, 0, 0, 1)
+	port, err := windows.CreateIoCompletionPort(windows.InvalidHandle, 0, 0, winPortConcurrency)
 	if err != nil {
 		return nil, fmt.Errorf(errWinCreatePort, err)
 	}

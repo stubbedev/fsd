@@ -5,6 +5,10 @@ package fsd
 import (
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"golang.org/x/sys/windows"
@@ -102,4 +106,46 @@ func TestWindowsExpandBelowKeepsTheRootAsGiven(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWindowsAFlushSeesChangesWhileAnEarlierFlushingThreadIsBusy(t *testing.T) {
+	const rounds = 20
+	dir := t.TempDir()
+	w, err := New(WithPaths(Literal(dir)+"/*"), WithFlushOnly())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	flushSees := func(name string) {
+		file := filepath.Join(dir, name)
+		if err := os.WriteFile(file, nil, testFilePerm); err != nil {
+			t.Error(err)
+			return
+		}
+		found := false
+		if err := w.Flush(func(ev Event) { found = found || samePath(ev.Path, file) }); err != nil {
+			t.Error(err)
+		} else if !found {
+			t.Errorf("a flush right after creating %s did not report it", name)
+		}
+	}
+	flushed := make(chan struct{})
+	var stop atomic.Bool
+	var spins int
+	var busy sync.WaitGroup
+	busy.Go(func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		flushSees("first")
+		close(flushed)
+		for !stop.Load() {
+			spins++
+		}
+	})
+	<-flushed
+	for i := range rounds {
+		flushSees(strconv.Itoa(i))
+	}
+	stop.Store(true)
+	busy.Wait()
 }
