@@ -7,7 +7,10 @@ import (
 	"testing"
 )
 
-const benchManyPatterns = 10000
+const (
+	benchManyPatterns = 10000
+	benchLiteralFiles = 4096
+)
 
 func BenchmarkMatcherAbs(b *testing.B) {
 	m, err := compileFilterPatterns([]string{"**/*.{go,md}"}, "/base")
@@ -133,35 +136,72 @@ func BenchmarkLiteralPlainPath(b *testing.B) {
 	}
 }
 
-func BenchmarkAddLiteralFile(b *testing.B) {
-	dir := b.TempDir()
-	const files = 4096
-	for i := range files {
-		if err := os.WriteFile(filepath.Join(dir, strconv.Itoa(i)), nil, testFilePerm); err != nil {
+func literalFiles(b *testing.B, dirs, perDir int) []string {
+	b.Helper()
+	base := b.TempDir()
+	var patterns []string
+	for d := range dirs {
+		dir := filepath.Join(base, strconv.Itoa(d))
+		if err := os.Mkdir(dir, testDirPerm); err != nil {
 			b.Fatal(err)
 		}
-	}
-	w, err := New(WithFlushOnly())
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer func() { _ = w.Close() }()
-	b.ReportAllocs()
-	i := 0
-	for b.Loop() {
-		if err := w.Add(Literal(filepath.Join(dir, strconv.Itoa(i%files)))); err != nil {
-			b.Fatal(err)
+		for f := range perDir {
+			file := filepath.Join(dir, strconv.Itoa(f))
+			if err := os.WriteFile(file, nil, testFilePerm); err != nil {
+				b.Fatal(err)
+			}
+			patterns = append(patterns, Literal(file))
 		}
-		i++
-		if i%files == 0 {
-			b.StopTimer()
-			for j := range files {
-				if err := w.Remove(Literal(filepath.Join(dir, strconv.Itoa(j)))); err != nil {
+	}
+	return patterns
+}
+
+func BenchmarkLiteralFiles(b *testing.B) {
+	for _, shape := range []struct {
+		name         string
+		dirs, perDir int
+	}{
+		{name: "one directory", dirs: 1, perDir: benchLiteralFiles},
+		{name: "a directory each", dirs: benchLiteralFiles, perDir: 1},
+	} {
+		patterns := literalFiles(b, shape.dirs, shape.perDir)
+		open := func(b *testing.B) *Watcher {
+			b.Helper()
+			w, err := New(WithFlushOnly())
+			if err != nil {
+				b.Fatal(err)
+			}
+			return w
+		}
+		b.Run("add/"+shape.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				w := open(b)
+				for _, pattern := range patterns {
+					if err := w.Add(pattern); err != nil {
+						b.Fatal(err)
+					}
+				}
+				_ = w.Close()
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*len(patterns)), "ns/pattern")
+		})
+		b.Run("replace/"+shape.name, func(b *testing.B) {
+			w := open(b)
+			defer func() { _ = w.Close() }()
+			if err := w.Add(patterns...); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := w.Remove(patterns[0]); err != nil {
+					b.Fatal(err)
+				}
+				if err := w.Add(patterns[0]); err != nil {
 					b.Fatal(err)
 				}
 			}
-			b.StartTimer()
-		}
+		})
 	}
 }
 

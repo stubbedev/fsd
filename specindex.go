@@ -1,6 +1,8 @@
 package fsd
 
 import (
+	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,10 +34,10 @@ func (idx *specIndex) add(specs []*watchSpec) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	for _, spec := range specs {
-		key := string(appendFold(nil, spec.rootSlash))
+		key := foldKey(spec.rootSlash)
 		idx.byRoot[key] = append(idx.byRoot[key], spec)
 		for dir, ok := parentSlash(spec.rootSlash); ok; dir, ok = parentSlash(dir) {
-			idx.toward[string(appendFold(nil, dir))]++
+			idx.toward[foldKey(dir)]++
 		}
 	}
 }
@@ -44,7 +46,7 @@ func (idx *specIndex) remove(specs []*watchSpec) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	for _, spec := range specs {
-		key := string(appendFold(nil, spec.rootSlash))
+		key := foldKey(spec.rootSlash)
 		kept := idx.byRoot[key]
 		for i, s := range kept {
 			if s == spec {
@@ -58,7 +60,7 @@ func (idx *specIndex) remove(specs []*watchSpec) {
 			idx.byRoot[key] = kept
 		}
 		for dir, ok := parentSlash(spec.rootSlash); ok; dir, ok = parentSlash(dir) {
-			key := string(appendFold(nil, dir))
+			key := foldKey(dir)
 			if idx.toward[key] <= 1 {
 				delete(idx.toward, key)
 			} else {
@@ -168,8 +170,9 @@ func (idx *specIndex) literalFileAt(pathSlash string) bool {
 }
 
 type rootPlan struct {
-	nest  bool
-	roots map[string]*watchRoot
+	nest   bool
+	roots  map[string]*watchRoot
+	nested map[string]int
 }
 
 type planChange struct {
@@ -180,7 +183,41 @@ type planChange struct {
 }
 
 func newRootPlan(nest bool) *rootPlan {
-	return &rootPlan{nest: nest, roots: make(map[string]*watchRoot)}
+	return &rootPlan{nest: nest, roots: make(map[string]*watchRoot), nested: make(map[string]int)}
+}
+
+func (p *rootPlan) without(keys map[string]struct{}) *rootPlan {
+	next := &rootPlan{nest: p.nest, roots: make(map[string]*watchRoot, len(p.roots)), nested: maps.Clone(p.nested)}
+	for key, r := range p.roots {
+		root := *r
+		next.roots[key] = &root
+	}
+	for key := range keys {
+		next.unset(key)
+	}
+	return next
+}
+
+func (p *rootPlan) set(key string, r *watchRoot) {
+	if _, exists := p.roots[key]; !exists {
+		p.countNested(key, 1)
+	}
+	p.roots[key] = r
+}
+
+func (p *rootPlan) unset(key string) {
+	if _, exists := p.roots[key]; exists {
+		p.countNested(key, -1)
+		delete(p.roots, key)
+	}
+}
+
+func (p *rootPlan) countNested(key string, delta int) {
+	for dir := filepath.Dir(key); dir != key; key, dir = dir, filepath.Dir(dir) {
+		if p.nested[dir] += delta; p.nested[dir] == 0 {
+			delete(p.nested, dir)
+		}
+	}
 }
 
 func (p *rootPlan) add(specs []*watchSpec) *planChange {
@@ -191,13 +228,13 @@ func (p *rootPlan) add(specs []*watchSpec) *planChange {
 		before:  make(map[string]watchRoot),
 	}
 	for _, spec := range specs {
-		region := spec.existing
+		region := spec.existing.path
 		subtree := spec.needsSubtree()
 		owner, ownerKey := p.owner(region)
-		if owner == nil || crossesLink(owner.path, region) {
-			key := string(appendFold(nil, region))
+		if owner == nil || spec.existing.redirectedBelow(owner.path) {
+			key := foldKey(region)
 			r := &watchRoot{path: region, subtree: subtree}
-			p.roots[key] = r
+			p.set(key, r)
 			change.watch[key] = r
 			if subtree || !p.nest {
 				p.absorb(r, key, change)
@@ -220,24 +257,20 @@ func (p *rootPlan) add(specs []*watchSpec) *planChange {
 	return change
 }
 
-func (p *rootPlan) drop(root string, specs []*watchSpec) []*watchSpec {
-	lost := string(appendFold(nil, root))
-	if _, ok := p.roots[lost]; !ok {
-		return nil
-	}
+func (p *rootPlan) ownedBy(keys map[string]struct{}, specs []*watchSpec) []*watchSpec {
 	var owned []*watchSpec
 	for _, spec := range specs {
-		if _, key := p.owner(spec.existing); key == lost {
+		_, key := p.owner(spec.existing.path)
+		if _, ok := keys[key]; ok {
 			owned = append(owned, spec)
 		}
 	}
-	delete(p.roots, lost)
 	return owned
 }
 
 func (p *rootPlan) owner(region string) (*watchRoot, string) {
 	for dir := region; ; {
-		key := string(appendFold(nil, dir))
+		key := foldKey(dir)
 		if r, ok := p.roots[key]; ok && (!p.nest || r.subtree || samePath(r.path, region)) {
 			return r, key
 		}
@@ -250,12 +283,15 @@ func (p *rootPlan) owner(region string) (*watchRoot, string) {
 }
 
 func (p *rootPlan) absorb(r *watchRoot, key string, change *planChange) {
+	if p.nested[key] == 0 {
+		return
+	}
 	for other, nested := range p.roots {
-		if other == key || !isPathUnder(r.path, nested.path) || crossesLink(r.path, nested.path) {
+		if other == key || !isPathUnder(r.path, nested.path) || redirectedBetween(r.path, nested.path) {
 			continue
 		}
 		r.subtree = true
-		delete(p.roots, other)
+		p.unset(other)
 		delete(change.extend, other)
 		_, existed := change.before[other]
 		if _, created := change.watch[other]; created && !existed {
@@ -277,18 +313,30 @@ func (c *planChange) remember(key string, r *watchRoot) {
 func (p *rootPlan) revert(change *planChange) {
 	for key := range change.watch {
 		if _, existed := change.before[key]; !existed {
-			delete(p.roots, key)
+			p.unset(key)
 		}
 	}
 	for key, before := range change.before {
 		r := before
-		p.roots[key] = &r
+		p.set(key, &r)
 	}
 }
 
-func crossesLink(root, path string) bool {
+type existingDir struct {
+	path   string
+	direct bool
+}
+
+func (d existingDir) redirectedBelow(root string) bool {
+	if samePath(d.path, root) {
+		return false
+	}
+	return !d.direct || redirectedBetween(root, filepath.Dir(d.path))
+}
+
+func redirectedBetween(root, path string) bool {
 	for dir := path; !samePath(dir, root); {
-		if info, err := os.Lstat(dir); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		if info, err := os.Lstat(dir); err == nil && redirects(dir, info) {
 			return true
 		}
 		parent := filepath.Dir(dir)
@@ -300,16 +348,32 @@ func crossesLink(root, path string) bool {
 	return false
 }
 
-func existingDirRoot(path string) string {
+func redirects(path string, info fs.FileInfo) bool {
+	return info.Mode()&fs.ModeSymlink != 0 || isShortName(path)
+}
+
+func statDirect(path string) (info fs.FileInfo, direct bool, err error) {
+	info, err = os.Lstat(path)
+	if err != nil {
+		return nil, false, err
+	}
+	direct = !redirects(path, info)
+	if !info.Mode().IsRegular() && !info.IsDir() {
+		info, err = os.Stat(path)
+	}
+	return info, direct, err
+}
+
+func existingDirRoot(path string) existingDir {
 	cur := filepath.Clean(path)
 	for {
-		info, err := os.Stat(cur)
+		info, direct, err := statDirect(cur)
 		if err == nil && info.IsDir() {
-			return cur
+			return existingDir{path: cur, direct: direct}
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return cur
+			return existingDir{path: cur, direct: true}
 		}
 		cur = parent
 	}
@@ -335,10 +399,14 @@ func relBelow(dir, path string) string {
 	return rel
 }
 
-func appendFold(dst []byte, s string) []byte {
+func foldKey(s string) string {
 	if !isWindows {
-		return append(dst, s...)
+		return s
 	}
+	return string(appendFold(nil, s))
+}
+
+func appendFold(dst []byte, s string) []byte {
 	for _, r := range s {
 		dst = utf8.AppendRune(dst, foldRune(r))
 	}

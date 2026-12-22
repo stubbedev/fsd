@@ -168,7 +168,8 @@ func (w *Watcher) Add(patterns ...string) error {
 	if len(added) == 0 {
 		return nil
 	}
-	specs := locateSpecs(added)
+	specs := flattenSpecs(added)
+	locateNew(specs)
 	w.index.add(specs)
 	change := w.plan.add(specs)
 	if err := w.applyChange(change); err != nil {
@@ -198,9 +199,13 @@ func (w *Watcher) Remove(patterns ...string) error {
 	if w.closed {
 		return fmt.Errorf(errClosedDelMsg, len(patterns), ErrClosed)
 	}
+	unwanted := make(map[string]struct{}, len(patterns))
+	for _, raw := range patterns {
+		unwanted[raw] = struct{}{}
+	}
 	var kept, removed []*specGroup
 	for _, g := range w.groups {
-		if slices.Contains(patterns, g.raw) {
+		if _, ok := unwanted[g.raw]; ok {
 			removed = append(removed, g)
 		} else {
 			kept = append(kept, g)
@@ -211,22 +216,38 @@ func (w *Watcher) Remove(patterns ...string) error {
 	}
 	removedSpecs := flattenSpecs(removed)
 	w.index.remove(removedSpecs)
-	next := newRootPlan(nestRoots)
-	next.add(locateSpecs(kept))
-	if touched, err := w.switchPlan(next, removedSpecs); err != nil {
+	if err := w.replan(removedSpecs, flattenSpecs(kept)); err != nil {
 		w.index.add(removedSpecs)
-		for _, key := range touched {
-			if prev, ok := w.plan.roots[key]; ok {
-				w.rewatch(*prev)
-			} else {
-				w.be.unwatch(next.roots[key].path)
-			}
-		}
 		return err
 	}
 	w.groups = kept
 	for _, g := range removed {
 		delete(w.registered, g.raw)
+	}
+	return nil
+}
+
+func (w *Watcher) replan(removed, kept []*watchSpec) error {
+	current := w.plan
+	touched := make(map[string]struct{})
+	for _, spec := range removed {
+		if owner, key := current.owner(spec.existing.path); owner != nil {
+			touched[key] = struct{}{}
+		}
+	}
+	affected := current.ownedBy(touched, kept)
+	locate(affected)
+	w.plan = current.without(touched)
+	change := w.plan.add(affected)
+	if err := w.applyChange(change); err != nil {
+		w.plan = current
+		w.restoreChange(change)
+		return err
+	}
+	for key := range touched {
+		if _, ok := w.plan.roots[key]; !ok {
+			w.be.unwatch(current.roots[key].path)
+		}
 	}
 	return nil
 }
@@ -302,10 +323,12 @@ func (w *Watcher) relocate(root string) ([]*watchSpec, error) {
 	if w.closed {
 		return nil, nil
 	}
-	specs := w.plan.drop(root, flattenSpecs(w.groups))
-	if len(specs) == 0 {
+	key := foldKey(root)
+	if _, ok := w.plan.roots[key]; !ok {
 		return nil, nil
 	}
+	specs := w.plan.ownedBy(map[string]struct{}{key: {}}, flattenSpecs(w.groups))
+	w.plan.unset(key)
 	var err error
 	for range recoverAttempts {
 		locate(specs)
@@ -346,14 +369,12 @@ func flattenSpecs(groups []*specGroup) []*watchSpec {
 	return specs
 }
 
-func locateSpecs(groups []*specGroup) []*watchSpec {
-	specs := flattenSpecs(groups)
-	locate(specs)
-	return specs
+func locateNew(specs []*watchSpec) {
+	locate(slices.DeleteFunc(slices.Clone(specs), func(spec *watchSpec) bool { return spec.existing.path != "" }))
 }
 
 func locate(specs []*watchSpec) {
-	found := make(map[string]string)
+	found := make(map[string]existingDir)
 	for _, spec := range specs {
 		existing, ok := found[spec.root]
 		if !ok {
@@ -427,15 +448,22 @@ func (w *Watcher) applyChange(change *planChange) error {
 
 func (w *Watcher) restoreChange(change *planChange) {
 	for _, key := range sortedKeys(change.watch) {
-		if _, existed := change.before[key]; !existed {
+		if _, planned := w.plan.roots[key]; !planned {
 			w.be.unwatch(change.watch[key].path)
 		}
 	}
-	for _, key := range sortedKeys(change.before) {
-		w.rewatch(change.before[key])
+	touched := make(map[string]struct{})
+	for key := range change.watch {
+		touched[key] = struct{}{}
 	}
-	for _, key := range sortedKeys(change.extend) {
-		if r, ok := w.plan.roots[key]; ok {
+	for key := range change.extend {
+		touched[key] = struct{}{}
+	}
+	for key := range change.dropped {
+		touched[key] = struct{}{}
+	}
+	for _, key := range sortedKeys(touched) {
+		if r, planned := w.plan.roots[key]; planned {
 			w.rewatch(*r)
 		}
 	}
@@ -445,31 +473,6 @@ func (w *Watcher) rewatch(root watchRoot) {
 	if err := w.be.watch(root, w.pruneFn); err != nil {
 		w.reportError(fmt.Errorf(errRestoreRootMsg, root.path, err))
 	}
-}
-
-func (w *Watcher) switchPlan(next *rootPlan, removed []*watchSpec) ([]string, error) {
-	current := w.plan.roots
-	var touched []string
-	for _, key := range sortedKeys(next.roots) {
-		root := *next.roots[key]
-		prev, existed := current[key]
-		if existed && prev.subtree == root.subtree && !slices.ContainsFunc(removed, func(s *watchSpec) bool {
-			return isPathUnder(root.path, s.existing)
-		}) {
-			continue
-		}
-		touched = append(touched, key)
-		if err := w.be.watch(root, w.pruneFn); err != nil {
-			return touched, fmt.Errorf(errWatchRootMsg, root.path, err)
-		}
-	}
-	for _, key := range sortedKeys(current) {
-		if _, ok := next.roots[key]; !ok {
-			w.be.unwatch(current[key].path)
-		}
-	}
-	w.plan = next
-	return nil, nil
 }
 
 func (w *Watcher) translate(raw rawEvent) (Event, bool) {

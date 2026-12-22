@@ -5,21 +5,26 @@ package fsd
 import "path/filepath"
 
 func (r rootSet) pruneFor(path string) (pruneFunc, bool) {
-	for root, entry := range r {
-		if isPathUnder(root, path) {
-			return entry.prune, true
-		}
-	}
-	return nil, false
+	entry, ok := r.above(path, "")
+	return entry.prune, ok
 }
 
 func (r rootSet) ownedElsewhere(path, except string) bool {
-	for root := range r {
-		if root != except && isPathUnder(root, path) {
-			return true
+	_, ok := r.above(path, except)
+	return ok
+}
+
+func (r rootSet) above(path, except string) (rootEntry, bool) {
+	for {
+		if entry, ok := r[path]; ok && path != except {
+			return entry, true
 		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return rootEntry{}, false
+		}
+		path = parent
 	}
-	return false
 }
 
 func (r watchRegion) dir() string {

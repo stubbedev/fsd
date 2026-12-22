@@ -422,6 +422,7 @@ func (b *inotifyBackend) unwatch(root string) {
 
 func (b *inotifyBackend) syncRootLocked(root string, entry rootEntry, bt *batch) error {
 	b.gen++
+	_, existed := b.roots[root]
 	var err error
 	if entry.subtree {
 		err = b.walkLocked(root, treeWalk{prune: entry.prune, bt: bt, onFile: b.ignoreFile, onDir: b.ignoreDir})
@@ -429,13 +430,15 @@ func (b *inotifyBackend) syncRootLocked(root string, entry rootEntry, bt *batch)
 		err = b.addWatchLocked(root)
 	}
 	if err != nil {
-		if _, existed := b.roots[root]; !existed {
+		if !existed {
 			b.releaseRootLocked(root)
 		}
 		return err
 	}
 	b.roots[root] = entry
-	b.sweepLocked(root)
+	if existed {
+		b.sweepLocked(root)
+	}
 	return nil
 }
 

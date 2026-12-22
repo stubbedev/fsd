@@ -333,16 +333,19 @@ func (b *kqueueBackend) watch(root watchRoot, prune pruneFunc) error {
 
 func (b *kqueueBackend) syncRootLocked(root watchRoot, prune pruneFunc, bt *batch) error {
 	b.gen++
+	_, existed := b.roots[root.path]
 	err := b.walkLocked(root.path, kqueueWalk{prune: prune, bt: bt, onFile: b.ignorePath, onDir: b.ignorePath})
 	b.flushChangesLocked(bt)
 	if err != nil {
-		if _, existed := b.roots[root.path]; !existed {
+		if !existed {
 			b.releaseRootLocked(root.path)
 		}
 		return err
 	}
 	b.roots[root.path] = rootEntry{prune: prune, subtree: root.subtree}
-	b.sweepLocked(root.path)
+	if existed {
+		b.sweepLocked(root.path)
+	}
 	return nil
 }
 

@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -698,18 +697,18 @@ type watchSpec struct {
 	matcher     *pathMatcher
 	deep        bool
 	literalFile string
-	existing    string
+	existing    existingDir
 }
 
 func (s *watchSpec) needsSubtree() bool {
-	return s.deep || !samePath(s.existing, filepath.Clean(s.root))
+	return s.deep || !samePath(s.existing.path, filepath.Clean(s.root))
 }
 
 func (s *watchSpec) region() watchRegion {
 	root := filepath.Clean(s.root)
 	switch {
-	case !samePath(s.existing, root):
-		return watchRegion{path: nextToward(s.existing, root), kind: regionTree}
+	case !samePath(s.existing.path, root):
+		return watchRegion{path: nextToward(s.existing.path, root), kind: regionTree}
 	case s.literalFile != "":
 		return watchRegion{path: filepath.Join(root, s.literalFile), kind: regionFile}
 	case s.deep:
@@ -755,13 +754,14 @@ func compileWatchPattern(raw, baseSlash string) ([]*watchSpec, error) {
 			if err != nil {
 				return nil, err
 			}
-			info, statErr := os.Stat(filepath.FromSlash(fullSlash))
+			info, direct, statErr := statDirect(filepath.FromSlash(fullSlash))
 			switch {
 			case statErr == nil && info.IsDir():
 				spec, err := makeWatchSpec(fullSlash, []string{doubleStar})
 				if err != nil {
 					return nil, err
 				}
+				spec.existing = existingDir{path: filepath.Clean(spec.root), direct: direct}
 				specs = append(specs, spec)
 			case statErr == nil:
 				parent, err := joinLiteralSlash(rootMarker, segs[:len(segs)-1])
