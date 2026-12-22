@@ -19,8 +19,9 @@ type specIndex struct {
 }
 
 type watchRoot struct {
-	path    string
-	subtree bool
+	path     string
+	subtree  bool
+	resolved resolvedRoot
 }
 
 func newSpecIndex() *specIndex {
@@ -231,7 +232,7 @@ func (p *rootPlan) add(specs []*watchSpec) *planChange {
 		region := spec.existing.path
 		subtree := spec.needsSubtree()
 		owner, ownerKey := p.owner(region)
-		if owner == nil || spec.existing.redirectedBelow(owner.path) {
+		if owner == nil || spec.existing.redirectedBelow(owner) {
 			key := foldKey(region)
 			r := &watchRoot{path: region, subtree: subtree}
 			p.set(key, r)
@@ -287,7 +288,7 @@ func (p *rootPlan) absorb(r *watchRoot, key string, change *planChange) {
 		return
 	}
 	for other, nested := range p.roots {
-		if other == key || !isPathUnder(r.path, nested.path) || redirectedBetween(r.path, nested.path) {
+		if other == key || !isPathUnder(r.path, nested.path) || r.redirects(nested.path) {
 			continue
 		}
 		r.subtree = true
@@ -327,11 +328,15 @@ type existingDir struct {
 	direct bool
 }
 
-func (d existingDir) redirectedBelow(root string) bool {
-	if samePath(d.path, root) {
+func (r *watchRoot) redirects(path string) bool {
+	return r.resolved.redirects(r.path, path)
+}
+
+func (d existingDir) redirectedBelow(root *watchRoot) bool {
+	if samePath(d.path, root.path) {
 		return false
 	}
-	return !d.direct || redirectedBetween(root, filepath.Dir(d.path))
+	return !d.direct || root.redirects(filepath.Dir(d.path))
 }
 
 func redirectedBetween(root, path string) bool {
