@@ -357,6 +357,43 @@ func TestWatcherPrune(t *testing.T) {
 	}
 }
 
+func TestWatcherAddWatchesAllPatternsOrNone(t *testing.T) {
+	t.Parallel()
+	for name, bad := range map[string]string{"an invalid pattern": "b/[", "a root that cannot be watched": "b/**"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			base := t.TempDir()
+			good, failing := filepath.Join(base, "a"), filepath.Join(base, "b")
+			for _, dir := range []string{good, failing} {
+				if err := os.Mkdir(dir, testDirPerm); err != nil {
+					t.Fatal(err)
+				}
+			}
+			fb := newFakeBackend()
+			fb.watchErrs[failing] = errors.New("boom")
+			w := newFakeWatcher(t, base, fb)
+			if err := w.Add("a/**", bad); err == nil {
+				t.Fatal("Add should fail")
+			}
+			fb.mu.Lock()
+			_, left := fb.watched[good]
+			fb.mu.Unlock()
+			if left {
+				t.Fatal("a pattern of the failed call is still watched")
+			}
+			if err := w.Add("a/**"); err != nil {
+				t.Fatal(err)
+			}
+			fb.mu.Lock()
+			_, watched := fb.watched[good]
+			fb.mu.Unlock()
+			if !watched {
+				t.Fatal("the pattern cannot be added on its own after the failed call")
+			}
+		})
+	}
+}
+
 func TestWatcherAddErrorRollback(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()

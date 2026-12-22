@@ -72,7 +72,9 @@ _ = w.Remove("assets/**/*.{png,svg}")
 ```
 
 `Add` and `Remove` accept the same patterns as `WithPaths`. Adding a pattern
-that is already watched is a no-op. Calling either after `Close` returns an
+that is already watched is a no-op. When `Add` returns an error, none of its new
+patterns is watched. Passing many patterns to one call is cheaper than one call
+for each. Calling either after `Close` returns an
 error matching `fsd.ErrClosed`.
 
 ### Flushing

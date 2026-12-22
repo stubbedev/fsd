@@ -154,10 +154,15 @@ func (w *Watcher) Add(patterns ...string) error {
 		return fmt.Errorf(errClosedAddMsg, len(patterns), ErrClosed)
 	}
 	var added []*specGroup
+	seen := make(map[string]struct{}, len(patterns))
 	for _, raw := range patterns {
-		if _, ok := w.registered[raw]; ok || slices.ContainsFunc(added, func(g *specGroup) bool { return g.raw == raw }) {
+		if _, ok := w.registered[raw]; ok {
 			continue
 		}
+		if _, ok := seen[raw]; ok {
+			continue
+		}
+		seen[raw] = struct{}{}
 		specs, err := compileWatchPattern(raw, w.baseSlash)
 		if err != nil {
 			return fmt.Errorf(errAddPatternMsg, raw, err)

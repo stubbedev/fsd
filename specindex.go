@@ -181,6 +181,12 @@ type planChange struct {
 	extend  map[string][]watchRegion
 	dropped map[string]watchRoot
 	before  map[string]watchRoot
+	checked map[redirectCheck]bool
+}
+
+type redirectCheck struct {
+	root   string
+	parent string
 }
 
 func newRootPlan(nest bool) *rootPlan {
@@ -227,12 +233,13 @@ func (p *rootPlan) add(specs []*watchSpec) *planChange {
 		extend:  make(map[string][]watchRegion),
 		dropped: make(map[string]watchRoot),
 		before:  make(map[string]watchRoot),
+		checked: make(map[redirectCheck]bool),
 	}
 	for _, spec := range specs {
 		region := spec.existing.path
 		subtree := spec.needsSubtree()
 		owner, ownerKey := p.owner(region)
-		if owner == nil || spec.existing.redirectedBelow(owner) {
+		if owner == nil || change.redirectedBelow(owner, spec.existing) {
 			key := foldKey(region)
 			r := &watchRoot{path: region, subtree: subtree}
 			p.set(key, r)
@@ -332,11 +339,20 @@ func (r *watchRoot) redirects(path string) bool {
 	return r.resolved.redirects(r.path, path)
 }
 
-func (d existingDir) redirectedBelow(root *watchRoot) bool {
+func (c *planChange) redirectedBelow(root *watchRoot, d existingDir) bool {
 	if samePath(d.path, root.path) {
 		return false
 	}
-	return !d.direct || root.redirects(filepath.Dir(d.path))
+	if !d.direct {
+		return true
+	}
+	check := redirectCheck{root: root.path, parent: filepath.Dir(d.path)}
+	redirected, ok := c.checked[check]
+	if !ok {
+		redirected = root.redirects(check.parent)
+		c.checked[check] = redirected
+	}
+	return redirected
 }
 
 func redirectedBetween(root, path string) bool {
