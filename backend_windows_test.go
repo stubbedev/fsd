@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -97,12 +98,14 @@ func TestWindowsExpandBelowKeepsTheRootAsGiven(t *testing.T) {
 	}{
 		{name: "existing", path: filepath.Join(short, shortSub), want: filepath.Join(short, sub)},
 		{name: "gone below an existing directory", path: filepath.Join(short, shortSub, "gone~1", "f"), want: filepath.Join(short, sub, "gone~1", "f")},
+		{name: "gone below a short directory", path: filepath.Join(short, shortSub, "gone", "f"), want: filepath.Join(short, sub, "gone", "f")},
 		{name: "a tilde in a long name", path: filepath.Join(short, "backup.txt~"), want: filepath.Join(short, "backup.txt~")},
 		{name: "no short component", path: filepath.Join(short, "f"), want: filepath.Join(short, "f")},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := expandBelow(short, tc.path); !samePath(got, tc.want) {
+			names := shortNames{lookup: longPath}
+			if got := names.expandBelow(short, tc.path); !samePath(got, tc.want) {
 				t.Fatalf("expandBelow(%q, %q) = %q, want %q", short, tc.path, got, tc.want)
 			}
 		})
@@ -181,5 +184,24 @@ func TestWindowsAPatternBeyondARedirectIsWatchedThere(t *testing.T) {
 				waitForEvent(t, w, testEventTimeout, func(ev Event) bool { return ev.Kind == Create && samePath(ev.Path, seen) })
 			})
 		}
+	}
+}
+
+func TestWindowsAShortDirectoryIsLookedUpOnce(t *testing.T) {
+	const entries = 100
+	lookups := 0
+	names := shortNames{lookup: func(path string) (string, error) {
+		lookups++
+		return strings.ReplaceAll(path, "LONGDI~1", "long directory"), nil
+	}}
+	for i := range entries {
+		entry := filepath.Join("sub"+strconv.Itoa(i), "f")
+		got := names.expandBelow(`C:\root`, filepath.Join(`C:\root\LONGDI~1`, entry))
+		if want := filepath.Join(`C:\root\long directory`, entry); got != want {
+			t.Fatalf("expanded to %q, want %q", got, want)
+		}
+	}
+	if lookups != 1 {
+		t.Fatalf("%d entries under one short directory took %d lookups, want 1", entries, lookups)
 	}
 }

@@ -411,6 +411,7 @@ func (b *windowsBackend) unnameLocked(r *winRoot) {
 }
 
 func (b *windowsBackend) parse(root string, prune pruneFunc, buf []byte, bt *batch) {
+	short := shortNames{lookup: longPath}
 	for off := 0; off+winExtNameOffset <= len(buf); {
 		rec := buf[off:]
 		next := binary.LittleEndian.Uint32(rec[winExtNextOffset:])
@@ -421,7 +422,7 @@ func (b *windowsBackend) parse(root string, prune pruneFunc, buf []byte, bt *bat
 			return
 		}
 		b.scratch = appendUTF16Path(b.scratch[:0], root, rec[winExtNameOffset:winExtNameOffset+nameLen])
-		path := expandBelow(root, string(b.scratch))
+		path := short.expandBelow(root, string(b.scratch))
 		switch action {
 		case windows.FILE_ACTION_ADDED, windows.FILE_ACTION_RENAMED_NEW_NAME:
 			bt.add(path, Create, isDir)
@@ -458,13 +459,36 @@ func appendUTF16Path(dst []byte, root string, name []byte) []byte {
 	return dst
 }
 
-func expandBelow(root, path string) string {
+type shortNames struct {
+	lookup func(path string) (string, error)
+	known  map[string]string
+}
+
+func (s *shortNames) expandBelow(root, path string) string {
 	below, _ := relUnder(root, path, pathSep)
-	if !strings.ContainsRune(below, shortNameMark) {
+	last := strings.LastIndexByte(below, shortNameMark)
+	if last < 0 {
 		return path
 	}
-	for dir := path; !samePath(dir, root); dir = filepath.Dir(dir) {
-		long, err := longPath(dir)
+	end := len(path)
+	if rest := strings.IndexByte(below[last:], pathSep); rest >= 0 {
+		end += last + rest - len(below)
+	}
+	prefix := path[:end]
+	long, ok := s.known[prefix]
+	if !ok {
+		if s.known == nil {
+			s.known = make(map[string]string)
+		}
+		long = s.expandPrefix(root, prefix)
+		s.known[prefix] = long
+	}
+	return long + path[end:]
+}
+
+func (s *shortNames) expandPrefix(root, prefix string) string {
+	for dir := prefix; !samePath(dir, root); dir = filepath.Dir(dir) {
+		long, err := s.lookup(dir)
 		if err != nil {
 			continue
 		}
@@ -475,7 +499,7 @@ func expandBelow(root, path string) string {
 		for _, name := range names[len(names)-depth:] {
 			expanded = joinPath(expanded, name)
 		}
-		return expanded + path[len(dir):]
+		return expanded + prefix[len(dir):]
 	}
-	return path
+	return prefix
 }

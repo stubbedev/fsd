@@ -18,7 +18,7 @@ const (
 	shortNameMark   = '~'
 	openDirOp       = "open"
 	resolveMinDepth = 4
-	finalPathSize   = 512
+	pathBufSize     = 512
 	noAccess        = 0
 	finalPathFlags  = 0
 	winShareAll     = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
@@ -70,14 +70,20 @@ func finalPath(path string) (string, error) {
 		return "", err
 	}
 	defer func() { _ = windows.CloseHandle(handle) }()
-	for size := uint32(finalPathSize); ; {
-		final := make([]uint16, size)
-		n, err := windows.GetFinalPathNameByHandle(handle, &final[0], size, finalPathFlags)
+	return readPath(func(buf *uint16, size uint32) (uint32, error) {
+		return windows.GetFinalPathNameByHandle(handle, buf, size, finalPathFlags)
+	})
+}
+
+func readPath(read func(buf *uint16, size uint32) (uint32, error)) (string, error) {
+	for size := uint32(pathBufSize); ; {
+		buf := make([]uint16, size)
+		n, err := read(&buf[0], size)
 		if err != nil {
 			return "", err
 		}
 		if n < size {
-			return windows.UTF16ToString(final[:n]), nil
+			return windows.UTF16ToString(buf[:n]), nil
 		}
 		size = n
 	}
@@ -97,12 +103,9 @@ func longPath(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	long := make([]uint16, windows.MAX_LONG_PATH)
-	n, err := windows.GetLongPathName(short, &long[0], windows.MAX_LONG_PATH)
-	if err != nil {
-		return "", err
-	}
-	return windows.UTF16ToString(long[:n]), nil
+	return readPath(func(buf *uint16, size uint32) (uint32, error) {
+		return windows.GetLongPathName(short, buf, size)
+	})
 }
 
 func foldRune(r rune) rune {
