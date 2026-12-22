@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"path/filepath"
 	"strings"
@@ -24,6 +25,7 @@ const (
 	winOpenFlags         = windows.FILE_FLAG_BACKUP_SEMANTICS | windows.FILE_FLAG_OVERLAPPED
 	winReadBufSize       = 64 * 1024
 	winPathScratchSize   = 512
+	winShortNameLimit    = 256
 	winPortConcurrency   = math.MaxInt32
 	winQuitKey           = 0
 	winFlushKey          = 1
@@ -63,6 +65,7 @@ type winRoot struct {
 	mask      uint32
 	ov        windows.Overlapped
 	buf       []byte
+	names     shortNames
 	cancelled bool
 }
 
@@ -188,6 +191,7 @@ func (b *windowsBackend) openLocked(watched watchRoot, prune pruneFunc) error {
 		subtree: watched.subtree,
 		mask:    b.mask,
 		buf:     make([]byte, winReadBufSize),
+		names:   newShortNames(longPath),
 	}
 	if err := r.read(); err != nil {
 		_ = windows.CloseHandle(handle)
@@ -394,9 +398,10 @@ func (b *windowsBackend) collect(key uintptr, n uint32, ioErr error, bt *batch) 
 	prune := r.prune
 	b.mu.Unlock()
 	if n == 0 {
+		clear(r.names.resolved)
 		bt.fail(ErrOverflow)
 	} else {
-		b.parse(r.path, prune, filled, bt)
+		b.parse(r.path, &r.names, prune, filled, bt)
 	}
 	if readErr != nil {
 		r.readFailed(readErr, bt)
@@ -415,8 +420,8 @@ func (b *windowsBackend) unnameLocked(r *winRoot) {
 	}
 }
 
-func (b *windowsBackend) parse(root string, prune pruneFunc, buf []byte, bt *batch) {
-	short := shortNames{lookup: longPath}
+func (b *windowsBackend) parse(root string, names *shortNames, prune pruneFunc, buf []byte, bt *batch) {
+	defer names.endBatch()
 	for off := 0; off+winExtNameOffset <= len(buf); {
 		rec := buf[off:]
 		next := binary.LittleEndian.Uint32(rec[winExtNextOffset:])
@@ -427,7 +432,8 @@ func (b *windowsBackend) parse(root string, prune pruneFunc, buf []byte, bt *bat
 			return
 		}
 		b.scratch = appendUTF16Path(b.scratch[:0], root, rec[winExtNameOffset:winExtNameOffset+nameLen])
-		path := short.expandBelow(root, string(b.scratch))
+		reported := string(b.scratch)
+		path := names.expandBelow(root, reported)
 		switch action {
 		case windows.FILE_ACTION_ADDED, windows.FILE_ACTION_RENAMED_NEW_NAME:
 			bt.add(path, Create, isDir)
@@ -435,6 +441,7 @@ func (b *windowsBackend) parse(root string, prune pruneFunc, buf []byte, bt *bat
 				b.dirStack = adoptTree(path, prune, bt, b.dirStack)
 			}
 		case windows.FILE_ACTION_REMOVED, windows.FILE_ACTION_RENAMED_OLD_NAME:
+			names.forget(reported, path)
 			bt.add(path, Delete, isDir)
 		case windows.FILE_ACTION_MODIFIED:
 			if !isDir {
@@ -465,8 +472,13 @@ func appendUTF16Path(dst []byte, root string, name []byte) []byte {
 }
 
 type shortNames struct {
-	lookup func(path string) (string, error)
-	known  map[string]string
+	lookup     func(path string) (string, error)
+	resolved   map[string]string
+	unresolved map[string]string
+}
+
+func newShortNames(lookup func(path string) (string, error)) shortNames {
+	return shortNames{lookup: lookup, resolved: make(map[string]string), unresolved: make(map[string]string)}
 }
 
 func (s *shortNames) expandBelow(root, path string) string {
@@ -479,32 +491,42 @@ func (s *shortNames) expandBelow(root, path string) string {
 	if rest := strings.IndexByte(below[last:], pathSep); rest >= 0 {
 		end += last + rest - len(below)
 	}
-	prefix := path[:end]
-	long, ok := s.known[prefix]
-	if !ok {
-		if s.known == nil {
-			s.known = make(map[string]string)
-		}
-		long = s.expandPrefix(root, prefix)
-		s.known[prefix] = long
-	}
-	return long + path[end:]
+	return s.expandPrefix(root, path[:end]) + path[end:]
 }
 
 func (s *shortNames) expandPrefix(root, prefix string) string {
-	for dir := prefix; !samePath(dir, root); dir = filepath.Dir(dir) {
-		long, err := s.lookup(dir)
-		if err != nil {
-			continue
-		}
-		expanded := root
-		names := strings.Split(long, string(pathSep))
-		known, _ := relUnder(root, dir, pathSep)
-		depth := strings.Count(known, string(pathSep)) + 1
-		for _, name := range names[len(names)-depth:] {
-			expanded = joinPath(expanded, name)
-		}
-		return expanded + prefix[len(dir):]
+	if long, ok := s.resolved[prefix]; ok {
+		return long
 	}
-	return prefix
+	if long, ok := s.unresolved[prefix]; ok {
+		return long
+	}
+	long, err := s.lookup(prefix)
+	if err != nil {
+		long = prefix
+		if parent := filepath.Dir(prefix); !samePath(parent, root) {
+			long = joinPath(s.expandBelow(root, parent), filepath.Base(prefix))
+		}
+		s.unresolved[prefix] = long
+		return long
+	}
+	below, _ := relUnder(root, prefix, pathSep)
+	names := strings.Split(long, string(pathSep))
+	long = root
+	for _, name := range names[len(names)-strings.Count(below, string(pathSep))-1:] {
+		long = joinPath(long, name)
+	}
+	if len(s.resolved) == winShortNameLimit {
+		clear(s.resolved)
+	}
+	s.resolved[prefix] = long
+	return long
 }
+
+func (s *shortNames) forget(reported, expanded string) {
+	maps.DeleteFunc(s.resolved, func(short, long string) bool {
+		return isPathUnder(reported, short) || isPathUnder(expanded, long)
+	})
+}
+
+func (s *shortNames) endBatch() { clear(s.unresolved) }

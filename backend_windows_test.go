@@ -105,7 +105,7 @@ func TestWindowsExpandBelowKeepsTheRootAsGiven(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			names := shortNames{lookup: longPath}
+			names := newShortNames(longPath)
 			if got := names.expandBelow(short, tc.path); !samePath(got, tc.want) {
 				t.Fatalf("expandBelow(%q, %q) = %q, want %q", short, tc.path, got, tc.want)
 			}
@@ -188,22 +188,73 @@ func TestWindowsAPatternBeyondARedirectIsWatchedThere(t *testing.T) {
 	}
 }
 
-func TestWindowsAShortDirectoryIsLookedUpOnce(t *testing.T) {
+func TestWindowsAShortDirectoryIsLookedUpAgainOnlyOnceItIsGone(t *testing.T) {
+	const (
+		root  = `C:\root`
+		short = `C:\root\LONGDI~1`
+	)
+	tests := []struct {
+		name    string
+		removed string
+		again   bool
+	}{
+		{name: "nothing removed"},
+		{name: "removed under its short name", removed: short, again: true},
+		{name: "removed under its long name", removed: `C:\root\long directory`, again: true},
+		{name: "an entry below it removed", removed: short + `\f`},
+		{name: "a neighbour removed", removed: `C:\root\long directory 2`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			long, lookups := "long directory", 0
+			names := newShortNames(func(path string) (string, error) {
+				lookups++
+				return strings.ReplaceAll(path, "LONGDI~1", long), nil
+			})
+			expect := func(entry, dir string) {
+				t.Helper()
+				if got, want := names.expandBelow(root, filepath.Join(short, entry)), filepath.Join(root, dir, entry); got != want {
+					t.Fatalf("expanded to %q, want %q", got, want)
+				}
+				names.endBatch()
+			}
+			expect("a", long)
+			expect("b", long)
+			if lookups != 1 {
+				t.Fatalf("two batches under one short directory took %d lookups, want 1", lookups)
+			}
+			if tc.removed != "" {
+				names.forget(tc.removed, names.expandBelow(root, tc.removed))
+			}
+			before := long
+			long = "long directory 3"
+			if tc.again {
+				expect("c", long)
+			} else {
+				expect("c", before)
+			}
+		})
+	}
+}
+
+func TestWindowsAGoneShortNameIsAskedForOncePerBatch(t *testing.T) {
 	const entries = 100
 	lookups := 0
-	names := shortNames{lookup: func(path string) (string, error) {
+	names := newShortNames(func(string) (string, error) {
 		lookups++
-		return strings.ReplaceAll(path, "LONGDI~1", "long directory"), nil
-	}}
-	for i := range entries {
-		entry := filepath.Join("sub"+strconv.Itoa(i), "f")
-		got := names.expandBelow(`C:\root`, filepath.Join(`C:\root\LONGDI~1`, entry))
-		if want := filepath.Join(`C:\root\long directory`, entry); got != want {
-			t.Fatalf("expanded to %q, want %q", got, want)
+		return "", os.ErrNotExist
+	})
+	for batch := 1; batch <= 2; batch++ {
+		for i := range entries {
+			path := filepath.Join(`C:\root\LONGDI~1`, strconv.Itoa(i))
+			if got := names.expandBelow(`C:\root`, path); got != path {
+				t.Fatalf("expanded to %q, want %q", got, path)
+			}
 		}
-	}
-	if lookups != 1 {
-		t.Fatalf("%d entries under one short directory took %d lookups, want 1", entries, lookups)
+		names.endBatch()
+		if lookups != batch {
+			t.Fatalf("%d batches took %d lookups", batch, lookups)
+		}
 	}
 }
 
