@@ -810,35 +810,28 @@ func (w *Watcher) scanInitial(spec *watchSpec, prune pruneFunc, found map[string
 		}
 		return
 	}
-	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	stack := []string{filepath.Clean(root)}
+	for len(stack) > 0 {
 		select {
 		case <-w.done:
-			return filepath.SkipAll
+			return
 		default:
 		}
-		if err != nil {
-			if path == root {
-				return err
+		dir := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		entries, err := readDir(dir)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			w.reportError(fmt.Errorf(errScanInitialMsg, dir, err))
+		}
+		for _, entry := range entries {
+			path := joinPath(dir, entry.Name())
+			if spec.match(filepath.ToSlash(path)) {
+				found[path] = entry.IsDir()
 			}
-			w.reportError(fmt.Errorf(errScanInitialMsg, path, err))
-			if d != nil && d.IsDir() {
-				return filepath.SkipDir
+			if entry.IsDir() && !prune(path) {
+				stack = append(stack, path)
 			}
-			return nil
 		}
-		if path == root {
-			return nil
-		}
-		if d.IsDir() && prune(path) {
-			return filepath.SkipDir
-		}
-		if spec.match(filepath.ToSlash(path)) {
-			found[filepath.Clean(path)] = d.IsDir()
-		}
-		return nil
-	})
-	if walkErr != nil {
-		w.reportError(fmt.Errorf(errScanInitialMsg, root, walkErr))
 	}
 }
 

@@ -32,7 +32,7 @@ func adoptTree(root string, prune pruneFunc, bt *batch, stack []string) []string
 }
 
 func adoptDir(dir string, prune pruneFunc, bt *batch, stack []string) ([]string, error) {
-	f, err := os.Open(dir) //nolint:gosec // dir lies under a watched root
+	f, err := openDir(dir)
 	if err != nil {
 		return stack, err
 	}

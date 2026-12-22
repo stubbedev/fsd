@@ -162,7 +162,7 @@ func statInto(snap pollSnapshot, path string) error {
 }
 
 func scanInto(snap pollSnapshot, root pollRoot, visited func(dir string, err error)) {
-	entries, err := readUnsorted(root.path)
+	entries, err := readDir(root.path)
 	if err != nil {
 		err = fmt.Errorf(errPollScanMsg, root.path, err)
 	}
@@ -178,15 +178,6 @@ func scanInto(snap pollSnapshot, root pollRoot, visited func(dir string, err err
 			scanInto(snap, pollRoot{path: path, prune: root.prune, subtree: true}, visited)
 		}
 	}
-}
-
-func readUnsorted(dir string) ([]os.DirEntry, error) {
-	f, err := os.Open(dir) //nolint:gosec // dir lies under a watched root
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	return f.ReadDir(-1)
 }
 
 func (b *pollBackend) loop() {
