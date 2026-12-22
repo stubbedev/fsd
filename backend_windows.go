@@ -72,6 +72,7 @@ type windowsBackend struct {
 	port      windows.Handle
 	closeOnce sync.Once
 	wg        sync.WaitGroup
+	pullMu    sync.Mutex
 
 	mu      sync.Mutex
 	roots   map[uintptr]*winRoot
@@ -285,6 +286,8 @@ func (b *windowsBackend) loop() {
 }
 
 func (b *windowsBackend) releaseCancelled() {
+	b.pullMu.Lock()
+	defer b.pullMu.Unlock()
 	for b.rootCount() > 0 {
 		var n uint32
 		var key uintptr
@@ -300,6 +303,13 @@ func (b *windowsBackend) releaseCancelled() {
 }
 
 func (b *windowsBackend) drain() error {
+	b.pullMu.Lock()
+	defer b.pullMu.Unlock()
+	select {
+	case <-b.done:
+		return ErrClosed
+	default:
+	}
 	for {
 		var n uint32
 		var key uintptr
@@ -326,11 +336,6 @@ func (b *windowsBackend) takeFlushes() []chan struct{} {
 
 func (b *windowsBackend) flush() error {
 	if b.pulled {
-		select {
-		case <-b.done:
-			return ErrClosed
-		default:
-		}
 		return b.drain()
 	}
 	flushed := make(chan struct{})

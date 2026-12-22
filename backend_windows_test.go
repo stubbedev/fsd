@@ -3,6 +3,7 @@
 package fsd
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -203,5 +204,37 @@ func TestWindowsAShortDirectoryIsLookedUpOnce(t *testing.T) {
 	}
 	if lookups != 1 {
 		t.Fatalf("%d entries under one short directory took %d lookups, want 1", entries, lookups)
+	}
+}
+
+func TestWindowsCloseDuringAFlush(t *testing.T) {
+	const (
+		rounds = 20
+		files  = 50
+	)
+	for range rounds {
+		dir := t.TempDir()
+		w, err := New(WithPaths(Literal(dir)+"/**"), WithFlushOnly())
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFiles(t, dir, files)
+		flushed := make(chan error)
+		started := make(chan struct{})
+		go func() {
+			close(started)
+			var err error
+			for err == nil {
+				err = w.Flush(func(Event) {})
+			}
+			flushed <- err
+		}()
+		<-started
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-flushed; !errors.Is(err, ErrClosed) {
+			t.Fatalf("a flush during Close failed with %v, want %v", err, ErrClosed)
+		}
 	}
 }
