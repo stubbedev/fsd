@@ -24,16 +24,22 @@ func shortPath(t *testing.T, path string) string {
 	return windows.UTF16ToString(buf[:n])
 }
 
-func TestWindowsAPatternThroughAShortNameIsSeenNextToItsAncestor(t *testing.T) {
-	base := t.TempDir()
-	long := filepath.Join(base, "a directory with a long name")
+func dirWithShortName(t *testing.T) (base, long, short string) {
+	t.Helper()
+	base = t.TempDir()
+	long = filepath.Join(base, "a directory with a long name")
 	if err := os.Mkdir(long, testDirPerm); err != nil {
 		t.Fatal(err)
 	}
-	short := filepath.Join(base, filepath.Base(shortPath(t, long)))
+	short = filepath.Join(base, filepath.Base(shortPath(t, long)))
 	if samePath(short, long) {
 		t.Skip("the volume does not generate short names")
 	}
+	return base, long, short
+}
+
+func TestWindowsAPatternThroughAShortNameIsSeenNextToItsAncestor(t *testing.T) {
+	base, long, short := dirWithShortName(t)
 	w, err := New(WithPaths(Literal(base)+"/**", Literal(short)+"/*"))
 	if err != nil {
 		t.Fatal(err)
@@ -44,4 +50,56 @@ func TestWindowsAPatternThroughAShortNameIsSeenNextToItsAncestor(t *testing.T) {
 	}
 	want := filepath.Join(short, "f")
 	waitForEvent(t, w, testEventTimeout, func(ev Event) bool { return ev.Kind == Create && samePath(ev.Path, want) })
+}
+
+func TestWindowsAWriteThroughAShortNameMatchesTheLongPath(t *testing.T) {
+	base, long, short := dirWithShortName(t)
+	const name = "a file with a long name.txt"
+	file := filepath.Join(long, name)
+	if err := os.WriteFile(file, []byte("1"), testFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	w, err := New(WithPaths(Literal(base)+"/*", Literal(file)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	expect := func(kind EventKind) {
+		t.Helper()
+		waitForEvent(t, w, testEventTimeout, func(ev Event) bool { return ev.Kind == kind && samePath(ev.Path, file) })
+	}
+	if err := os.WriteFile(filepath.Join(short, name), []byte("22"), testFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	expect(Modify)
+	if err := os.Remove(filepath.Join(short, name)); err != nil {
+		t.Fatal(err)
+	}
+	expect(Delete)
+}
+
+func TestWindowsExpandBelowKeepsTheRootAsGiven(t *testing.T) {
+	_, long, short := dirWithShortName(t)
+	const sub = "another long directory name"
+	if err := os.Mkdir(filepath.Join(long, sub), testDirPerm); err != nil {
+		t.Fatal(err)
+	}
+	shortSub := filepath.Base(shortPath(t, filepath.Join(long, sub)))
+	tests := []struct {
+		name string
+		path string
+		want string
+	}{
+		{name: "existing", path: filepath.Join(short, shortSub), want: filepath.Join(short, sub)},
+		{name: "gone below an existing directory", path: filepath.Join(short, shortSub, "gone~1", "f"), want: filepath.Join(short, sub, "gone~1", "f")},
+		{name: "a tilde in a long name", path: filepath.Join(short, "backup.txt~"), want: filepath.Join(short, "backup.txt~")},
+		{name: "no short component", path: filepath.Join(short, "f"), want: filepath.Join(short, "f")},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := expandBelow(short, tc.path); !samePath(got, tc.want) {
+				t.Fatalf("expandBelow(%q, %q) = %q, want %q", short, tc.path, got, tc.want)
+			}
+		})
+	}
 }

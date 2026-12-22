@@ -34,16 +34,46 @@ func openDir(path string) (*os.File, error) {
 
 func isShortName(path string) bool {
 	base := filepath.Base(path)
-	if strings.IndexByte(base, shortNameMark) < 0 {
+	if !strings.ContainsRune(base, shortNameMark) {
 		return false
 	}
+	long, err := longPath(path)
+	return err == nil && !strings.EqualFold(filepath.Base(long), base)
+}
+
+func longPath(path string) (string, error) {
 	short, err := windows.UTF16PtrFromString(path)
 	if err != nil {
-		return false
+		return "", err
 	}
 	long := make([]uint16, windows.MAX_LONG_PATH)
 	n, err := windows.GetLongPathName(short, &long[0], windows.MAX_LONG_PATH)
-	return err == nil && !strings.EqualFold(filepath.Base(windows.UTF16ToString(long[:n])), base)
+	if err != nil {
+		return "", err
+	}
+	return windows.UTF16ToString(long[:n]), nil
+}
+
+func expandBelow(root, path string) string {
+	below, _ := relUnder(root, path, pathSep)
+	if !strings.ContainsRune(below, shortNameMark) {
+		return path
+	}
+	for dir := path; !samePath(dir, root); dir = filepath.Dir(dir) {
+		long, err := longPath(dir)
+		if err != nil {
+			continue
+		}
+		expanded := root
+		names := strings.Split(long, string(pathSep))
+		known, _ := relUnder(root, dir, pathSep)
+		depth := strings.Count(known, string(pathSep)) + 1
+		for _, name := range names[len(names)-depth:] {
+			expanded = joinPath(expanded, name)
+		}
+		return expanded + path[len(dir):]
+	}
+	return path
 }
 
 func foldRune(r rune) rune {

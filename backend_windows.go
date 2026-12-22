@@ -417,7 +417,7 @@ func (b *windowsBackend) parse(root string, prune pruneFunc, buf []byte, bt *bat
 			return
 		}
 		b.scratch = appendUTF16Path(b.scratch[:0], root, rec[winExtNameOffset:winExtNameOffset+nameLen])
-		path := string(b.scratch)
+		path := expandBelow(root, string(b.scratch))
 		switch action {
 		case windows.FILE_ACTION_ADDED, windows.FILE_ACTION_RENAMED_NEW_NAME:
 			bt.add(path, Create, isDir)

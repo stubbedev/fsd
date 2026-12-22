@@ -186,7 +186,9 @@ the BSDs are never watched.
   stops its ancestors from being renamed. Write notifications are only
   requested when `Modify` is wanted. Handles are all
   completed through a single I/O completion port. Each notification carries
-  the file attributes, so `IsDir` needs no extra lookups. Requires Windows 10
+  the file attributes, so `IsDir` needs no extra lookups. Windows may report an
+  8.3 short name beneath a root; it is expanded, unless the entry that has it is
+  already gone. Requires Windows 10
   1709 or later.
 - The polling fallback scans once per second. Build with `-tags fsd_poll` to
   use it on any platform, for example on network filesystems where kernel
