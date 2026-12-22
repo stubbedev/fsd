@@ -4,6 +4,7 @@ package fsd
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -148,4 +149,37 @@ func TestWindowsAFlushSeesChangesWhileAnEarlierFlushingThreadIsBusy(t *testing.T
 	}
 	stop.Store(true)
 	busy.Wait()
+}
+
+func TestWindowsAPatternBeyondARedirectIsWatchedThere(t *testing.T) {
+	redirects := map[string]func(target, link string) error{
+		"junction": func(target, link string) error {
+			return exec.Command("cmd", "/c", "mklink", "/J", link, target).Run()
+		},
+		"symlink": os.Symlink,
+	}
+	for name, redirect := range redirects {
+		for _, below := range []string{"", filepath.Join("a", "b", "c", "d", "e")} {
+			t.Run(name+"/"+strconv.Itoa(len(below)), func(t *testing.T) {
+				target, base := t.TempDir(), t.TempDir()
+				if err := os.MkdirAll(filepath.Join(target, below), testDirPerm); err != nil {
+					t.Fatal(err)
+				}
+				link := filepath.Join(base, "link")
+				if err := redirect(target, link); err != nil {
+					t.Fatal(err)
+				}
+				w, err := New(WithPaths(Literal(base)+"/**", Literal(filepath.Join(link, below))+"/*"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = w.Close() }()
+				if err := os.WriteFile(filepath.Join(target, below, "f"), nil, testFilePerm); err != nil {
+					t.Fatal(err)
+				}
+				seen := filepath.Join(link, below, "f")
+				waitForEvent(t, w, testEventTimeout, func(ev Event) bool { return ev.Kind == Create && samePath(ev.Path, seen) })
+			})
+		}
+	}
 }

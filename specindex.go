@@ -349,7 +349,7 @@ func redirectedBetween(root, path string) bool {
 }
 
 func redirects(path string, info fs.FileInfo) bool {
-	return info.Mode()&fs.ModeSymlink != 0 || isShortName(path)
+	return info.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0 || isShortName(path)
 }
 
 func statDirect(path string) (info fs.FileInfo, direct bool, err error) {
