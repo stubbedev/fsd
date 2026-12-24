@@ -64,7 +64,7 @@ var winKindBits = kindBits{
 	Attrib: winAttribMask,
 }
 
-var supportedKinds = winKindBits.reported()
+var supportedKinds = winKindBits.reported() | renameKinds
 
 const winModifiedKinds = kindSet(1<<Modify | 1<<Attrib)
 
@@ -448,13 +448,20 @@ func (b *windowsBackend) parse(root string, names *shortNames, prune pruneFunc, 
 		path := names.expandBelow(root, reported)
 		switch action {
 		case windows.FILE_ACTION_ADDED, windows.FILE_ACTION_RENAMED_NEW_NAME:
-			bt.add(path, Create, isDir)
+			arrived := Create
+			if action == windows.FILE_ACTION_RENAMED_NEW_NAME {
+				arrived = MoveIn
+			}
+			bt.add(path, arrived, isDir)
 			if isDir {
 				b.dirStack = adoptTree(path, prune, bt, b.dirStack)
 			}
-		case windows.FILE_ACTION_REMOVED, windows.FILE_ACTION_RENAMED_OLD_NAME:
+		case windows.FILE_ACTION_REMOVED:
 			names.forget(reported, path)
 			bt.add(path, Delete, isDir)
+		case windows.FILE_ACTION_RENAMED_OLD_NAME:
+			names.forget(reported, path)
+			bt.add(path, MoveOut, isDir)
 		case windows.FILE_ACTION_MODIFIED:
 			bt.addKinds(path, b.modifiedKinds(rec), isDir)
 		}

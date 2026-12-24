@@ -79,7 +79,7 @@ var fseventsKindBits = kindBits{
 	Attrib: fseventsAttribMask,
 }
 
-var supportedKinds = fseventsKindBits.reported()
+var supportedKinds = fseventsKindBits.reported() | renameKinds
 
 var (
 	dlopenAddr           uintptr
@@ -588,10 +588,18 @@ func (b *fseventsBackend) classify(path string, f uint32, st *unix.Stat_t, prune
 		bt.addKinds(path, changed, isDir)
 	case moved == fseventsItemRemoved, moved != fseventsItemCreated && st == nil:
 		b.births.forget(path)
-		bt.add(path, Delete, isDir)
+		left := Delete
+		if moved&fseventsItemRemoved == 0 {
+			left = MoveOut
+		}
+		bt.add(path, left, isDir)
 	default:
 		if st == nil || b.births.announce(path, st) {
-			bt.add(path, Create, isDir)
+			arrived := Create
+			if moved&^fseventsItemRemoved == fseventsItemRenamed {
+				arrived = MoveIn
+			}
+			bt.add(path, arrived, isDir)
 			if isDir {
 				b.dirStack = adoptTree(path, prune, bt, b.dirStack)
 			}

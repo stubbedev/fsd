@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	everyKind     = defaultKinds | 1<<Attrib | 1<<Open | 1<<CloseWrite | 1<<CloseNoWrite
+	everyKind     = defaultKinds | 1<<Attrib | 1<<Open | 1<<CloseWrite | 1<<CloseNoWrite | renameKinds
 	readOnlyPerm  = 0o444
 	accessedBytes = 16
 )
@@ -28,6 +28,8 @@ func TestEventKindNames(t *testing.T) {
 		{Open, eventOpenName},
 		{CloseWrite, eventCloseWriteName},
 		{CloseNoWrite, eventCloseNoWriteName},
+		{MoveIn, eventMoveInName},
+		{MoveOut, eventMoveOutName},
 		{lastKind + 1, eventUnknown},
 	} {
 		if got := tc.kind.String(); got != tc.want {
@@ -40,9 +42,11 @@ func expectedKinds() kindSet {
 	switch backendName {
 	case "inotify":
 		return everyKind
+	case "FSEvents", "ReadDirectoryChangesExW":
+		return defaultKinds | 1<<Attrib | renameKinds
 	case "kqueue":
 		if runtime.GOOS == "freebsd" || runtime.GOOS == "netbsd" {
-			return everyKind
+			return everyKind &^ renameKinds
 		}
 	}
 	return defaultKinds | 1<<Attrib
@@ -260,4 +264,148 @@ func kindNames(s kindSet) string {
 		names = append(names, k.String())
 	}
 	return "[" + strings.Join(names, " ") + "]"
+}
+
+func TestRenameKinds(t *testing.T) {
+	if !exactFlush {
+		t.Skip("Flush is not exact on this platform")
+	}
+	if !supportedKinds.has(MoveIn) {
+		t.Skipf("the %s backend cannot tell renames", backendName)
+	}
+	const (
+		arrivals   = kindSet(1<<Create | 1<<MoveIn)
+		departures = kindSet(1<<Delete | 1<<MoveOut)
+	)
+	asked := []struct {
+		name  string
+		kinds kindSet
+	}{
+		{name: "default"},
+		{name: "entries and renames", kinds: entryKinds | renameKinds},
+		{name: "move-in only", kinds: 1 << MoveIn},
+		{name: "move-out only", kinds: 1 << MoveOut},
+	}
+	write := func(t *testing.T, path string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte("content"), testFilePerm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rename := func(t *testing.T, from, to string) {
+		t.Helper()
+		if err := os.Rename(from, to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, action := range []struct {
+		name     string
+		setup    func(t *testing.T, target, temp string)
+		act      func(t *testing.T, target, temp string)
+		compared kindSet
+		want     [4]kindSet
+	}{
+		{
+			name:     "create",
+			act:      func(t *testing.T, target, _ string) { t.Helper(); write(t, target) },
+			compared: arrivals,
+			want:     [4]kindSet{1 << Create, 1 << Create, 0, 0},
+		},
+		{
+			name:     "rename into place",
+			setup:    func(t *testing.T, _, temp string) { t.Helper(); write(t, temp) },
+			act:      func(t *testing.T, target, temp string) { t.Helper(); rename(t, temp, target) },
+			compared: arrivals,
+			want:     [4]kindSet{1 << Create, 1 << MoveIn, 1 << MoveIn, 0},
+		},
+		{
+			name:     "rename over the target",
+			setup:    func(t *testing.T, target, temp string) { t.Helper(); write(t, target); write(t, temp) },
+			act:      func(t *testing.T, target, temp string) { t.Helper(); rename(t, temp, target) },
+			compared: arrivals,
+			want:     [4]kindSet{1 << Create, 1 << MoveIn, 1 << MoveIn, 0},
+		},
+		{
+			name:  "remove",
+			setup: func(t *testing.T, target, _ string) { t.Helper(); write(t, target) },
+			act: func(t *testing.T, target, _ string) {
+				t.Helper()
+				if err := os.Remove(target); err != nil {
+					t.Fatal(err)
+				}
+			},
+			compared: departures,
+			want:     [4]kindSet{1 << Delete, 1 << Delete, 0, 0},
+		},
+		{
+			name:     "rename away",
+			setup:    func(t *testing.T, target, _ string) { t.Helper(); write(t, target) },
+			act:      func(t *testing.T, target, temp string) { t.Helper(); rename(t, target, temp) },
+			compared: departures,
+			want:     [4]kindSet{1 << Delete, 1 << MoveOut, 0, 1 << MoveOut},
+		},
+	} {
+		for i, kinds := range asked {
+			t.Run(action.name+"/"+kinds.name, func(t *testing.T) {
+				t.Parallel()
+				dir := t.TempDir()
+				target, temp := filepath.Join(dir, "f"), filepath.Join(dir, "f.tmp")
+				if action.setup != nil {
+					action.setup(t, target, temp)
+				}
+				opts := []Option{WithFlushOnly(), WithPaths(Literal(target))}
+				if kinds.kinds != 0 {
+					opts = append(opts, WithKinds(kinds.kinds.list()...))
+				}
+				w, err := New(opts...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = w.Close() }()
+				action.act(t, target, temp)
+				if got := flushedKinds(t, w, target) & action.compared; got != action.want[i] {
+					t.Fatalf("reported %s, want %s", kindNames(got), kindNames(action.want[i]))
+				}
+			})
+		}
+	}
+}
+
+func TestRenamedDirectoryContentsAreCreated(t *testing.T) {
+	if !exactFlush {
+		t.Skip("Flush is not exact on this platform")
+	}
+	if !supportedKinds.has(MoveIn) {
+		t.Skipf("the %s backend cannot tell renames", backendName)
+	}
+	dir := t.TempDir()
+	staged := filepath.Join(dir, "staged")
+	if err := os.Mkdir(staged, testDirPerm); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staged, "f"), nil, testFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	w, err := New(WithFlushOnly(), WithKinds(entryKinds.list()...), WithKinds(renameKinds.list()...), WithPaths(Literal(dir)+"/**"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	placed := filepath.Join(dir, "placed")
+	if err := os.Rename(staged, placed); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]kindSet{}
+	if err := w.Flush(func(ev Event) { got[filepath.Clean(ev.Path)] |= 1 << ev.Kind }); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]kindSet{
+		staged:                     1 << MoveOut,
+		placed:                     1 << MoveIn,
+		filepath.Join(placed, "f"): 1 << Create,
+	} {
+		if got[path] != want {
+			t.Errorf("%s reported %s, want %s", path, kindNames(got[path]), kindNames(want))
+		}
+	}
 }

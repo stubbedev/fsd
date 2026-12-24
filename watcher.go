@@ -37,6 +37,7 @@ type Watcher struct {
 	include   []*pathMatcher
 	exclude   []*pathMatcher
 	wanted    kindSet
+	reported  [lastKind + 1]EventKind
 	filter    func(Event) bool
 	debounce  time.Duration
 	initial   bool
@@ -116,6 +117,7 @@ func newWatcher(openBackend func(kernelHints) (backend, error), opts ...Option) 
 		include:    include,
 		exclude:    exclude,
 		wanted:     kinds,
+		reported:   kinds.reportedAs(),
 		filter:     cfg.filter,
 		debounce:   cfg.debounce,
 		initial:    cfg.initial,
@@ -487,7 +489,7 @@ func (w *Watcher) restoreChange(change *planChange) {
 
 func (w *Watcher) translate(raw rawEvent) (Event, bool) {
 	ev := Event{
-		Kind:  raw.kind,
+		Kind:  w.reported[raw.kind],
 		Path:  raw.path,
 		IsDir: raw.isDir,
 		Time:  time.Now().UTC(),
@@ -499,7 +501,7 @@ func (w *Watcher) translate(raw rawEvent) (Event, bool) {
 }
 
 func (w *Watcher) accepts(kind EventKind, path string) bool {
-	return w.wanted.has(kind) && w.matches(path)
+	return w.wanted.has(w.reported[kind]) && w.matches(path)
 }
 
 func (w *Watcher) acceptsFile(path string) bool {
@@ -512,7 +514,7 @@ func (w *Watcher) matches(path string) bool {
 }
 
 func (w *Watcher) reportsRoot(raw rawEvent) bool {
-	return w.wanted.has(raw.kind) && w.selects(filepath.ToSlash(raw.path))
+	return w.wanted.has(w.reported[raw.kind]) && w.selects(filepath.ToSlash(raw.path))
 }
 
 func (w *Watcher) selects(slash string) bool {

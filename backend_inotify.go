@@ -54,7 +54,7 @@ var inotifyKindBits = kindBits{
 	CloseNoWrite: unix.IN_CLOSE_NOWRITE,
 }
 
-var supportedKinds = inotifyKindBits.reported()
+var supportedKinds = inotifyKindBits.reported() | renameKinds
 
 type inotifyBackend struct {
 	sink
@@ -283,7 +283,11 @@ func (b *inotifyBackend) handleLocked(watched inotifyTarget, wd int32, mask uint
 	switch {
 	case mask&(unix.IN_CREATE|unix.IN_MOVED_TO) != 0:
 		target := b.joinViewLocked(dirPath, name)
-		bt.addBorrowed(target, Create, isDir)
+		arrived := Create
+		if mask&unix.IN_MOVED_TO != 0 {
+			arrived = MoveIn
+		}
+		bt.addBorrowed(target, arrived, isDir)
 		switch {
 		case isDir:
 			b.adoptTreeLocked(strings.Clone(target))
@@ -304,7 +308,7 @@ func (b *inotifyBackend) handleLocked(watched inotifyTarget, wd int32, mask uint
 		}
 	case mask&unix.IN_MOVED_FROM != 0:
 		target := b.joinViewLocked(dirPath, name)
-		bt.addBorrowed(target, Delete, isDir)
+		bt.addBorrowed(target, MoveOut, isDir)
 		if isDir {
 			b.removeTreeLocked(target)
 		}

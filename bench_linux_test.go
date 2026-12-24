@@ -47,3 +47,40 @@ func benchmarkAccess(b *testing.B, pattern func(dir, file string) string) {
 		b.Fatal("no access event")
 	}
 }
+
+func BenchmarkRenameEvents(b *testing.B) {
+	for _, tc := range []struct {
+		name  string
+		kinds []EventKind
+	}{
+		{name: "create and delete", kinds: []EventKind{Create, Delete}},
+		{name: "move-in and move-out", kinds: []EventKind{MoveIn, MoveOut}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			w, path := flushOnlyFile(b, globIn, tc.kinds...)
+			names := [2]*byte{}
+			for i, p := range []string{path, path + ".tmp"} {
+				var err error
+				if names[i], err = unix.BytePtrFromString(p); err != nil {
+					b.Fatal(err)
+				}
+			}
+			cwd := unix.AT_FDCWD
+			seen := 0
+			count := func(Event) { seen++ }
+			b.ReportAllocs()
+			for i := 0; b.Loop(); i++ {
+				from, to := names[i%2], names[(i+1)%2]
+				if _, _, errno := unix.Syscall6(unix.SYS_RENAMEAT2, uintptr(cwd), uintptr(unsafe.Pointer(from)), uintptr(cwd), uintptr(unsafe.Pointer(to)), 0, 0); errno != 0 {
+					b.Fatal(errno)
+				}
+				if err := w.Flush(count); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if seen == 0 {
+				b.Fatal("no rename event")
+			}
+		})
+	}
+}

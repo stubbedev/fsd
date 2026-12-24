@@ -14,6 +14,8 @@ const (
 	eventOpenName         = "open"
 	eventCloseWriteName   = "close-write"
 	eventCloseNoWriteName = "close-nowrite"
+	eventMoveInName       = "move-in"
+	eventMoveOutName      = "move-out"
 	eventUnknown          = "unknown"
 )
 
@@ -27,9 +29,13 @@ const (
 	Open
 	CloseWrite
 	CloseNoWrite
+	MoveIn
+	MoveOut
 )
 
-const lastKind = CloseNoWrite
+const lastKind = MoveOut
+
+var kindFallback = [lastKind + 1]EventKind{MoveIn: Create, MoveOut: Delete}
 
 func (k EventKind) String() string {
 	switch k {
@@ -47,19 +53,35 @@ func (k EventKind) String() string {
 		return eventCloseWriteName
 	case CloseNoWrite:
 		return eventCloseNoWriteName
+	case MoveIn:
+		return eventMoveInName
+	case MoveOut:
+		return eventMoveOutName
 	default:
 		return eventUnknown
 	}
 }
 
-type kindSet uint8
+type kindSet uint16
 
 const (
 	defaultKinds = kindSet(1<<Create | 1<<Modify | 1<<Delete)
 	entryKinds   = kindSet(1<<Create | 1<<Delete)
+	renameKinds  = kindSet(1<<MoveIn | 1<<MoveOut)
 	fileKinds    = kindSet(1<<Modify | 1<<Attrib | 1<<Open | 1<<CloseWrite | 1<<CloseNoWrite)
-	dirKinds     = entryKinds | 1<<Attrib
+	dirKinds     = entryKinds | renameKinds | 1<<Attrib
 )
+
+func (s kindSet) reportedAs() [lastKind + 1]EventKind {
+	var as [lastKind + 1]EventKind
+	for k := Create; k <= lastKind; k++ {
+		as[k] = k
+		if fallback := kindFallback[k]; fallback != 0 && !s.has(k) {
+			as[k] = fallback
+		}
+	}
+	return as
+}
 
 func (s kindSet) has(k EventKind) bool { return s&(1<<k) != 0 }
 

@@ -3,8 +3,8 @@
 File system delta: a low overhead file watching library for Go.
 
 `fsd` turns native operating system change notifications into a filtered stream of
-create, modify and delete events, and on request attribute changes, opens and
-closes. It is meant to be imported by other Go programs
+create, modify and delete events, and on request renames, attribute changes,
+opens and closes. It is meant to be imported by other Go programs
 and has no dependencies beyond `golang.org/x/sys`. It never needs cgo.
 
 ## Backends
@@ -59,8 +59,9 @@ func main() {
 
 `Event.Path` is an absolute path in native OS form. `Event.Time` is UTC. A
 rename is reported as a delete of the old path followed by a create of the new
-path. Directory events carry `IsDir = true`, so a new subfolder anywhere under a
-watched tree arrives as a `Create` event with `IsDir` set to true.
+path, unless the watcher asks for `MoveOut` and `MoveIn`. Directory events
+carry `IsDir = true`, so a new subfolder anywhere under a watched tree arrives
+as a `Create` event with `IsDir` set to true.
 
 ### Event kinds
 
@@ -71,13 +72,23 @@ for the directories and files whose patterns need it.
 
 | Kind | `String()` | Reported when |
 | --- | --- | --- |
-| `Create` | `create` | a path appears, or is renamed into place |
+| `Create` | `create` | a path appears; also a path renamed into place, unless `MoveIn` is wanted |
 | `Modify` | `modify` | a file's contents are written |
-| `Delete` | `delete` | a path disappears, or is renamed away |
+| `Delete` | `delete` | a path disappears; also a path renamed away, unless `MoveOut` is wanted |
+| `MoveIn` | `move-in` | a path arrives by a rename, such as an atomic save renaming a finished temporary file over its target |
+| `MoveOut` | `move-out` | a path is renamed away |
 | `Attrib` | `attrib` | the metadata of a file or directory changes: permissions, owner, ACLs, extended attributes, timestamps set explicitly, a file's link count |
 | `Open` | `open` | a file is opened |
 | `CloseWrite` | `close-write` | a file opened for writing is closed |
 | `CloseNoWrite` | `close-nowrite` | a file opened without write access is closed |
+
+A watcher that asks for `MoveIn` gets it in place of `Create` for a path that
+arrived by a rename, and one that asks for `MoveOut` gets it in place of
+`Delete` for a path a rename took away; a watcher that asks for neither sees a
+rename as `Delete` and `Create`, as before. A rename over an existing path is
+a `MoveIn` of that path; Windows may report a `Delete` of the replaced file
+first. The contents of a directory renamed into a watched tree are reported as
+`Create`, the directory itself as `MoveIn`.
 
 `Open`, `CloseWrite` and `CloseNoWrite` are reported for files, never for
 directories; `Modify` neither. Where a backend cannot report a kind, `New`
@@ -88,13 +99,20 @@ come:
 | Kind | Linux | macOS | FreeBSD, NetBSD | OpenBSD, DragonFly BSD | Windows | Polling |
 | --- | --- | --- | --- | --- | --- | --- |
 | `Create`, `Modify`, `Delete` | yes | yes | yes | yes | yes | yes |
+| `MoveIn`, `MoveOut` | `IN_MOVED_TO`, `IN_MOVED_FROM` | `ItemRenamed` | no | no | `FILE_ACTION_RENAMED_NEW_NAME`, `_OLD_NAME` | no |
 | `Attrib` | `IN_ATTRIB` | `ItemInodeMetaMod`, `ItemChangeOwner`, `ItemXattrMod`, `ItemFinderInfoMod` | `NOTE_ATTRIB`, `NOTE_LINK` | `NOTE_ATTRIB`, `NOTE_LINK` | `FILE_NOTIFY_CHANGE_ATTRIBUTES`, `FILE_NOTIFY_CHANGE_SECURITY` | mode, owner, link count, change time |
 | `Open` | `IN_OPEN` | no | `NOTE_OPEN` | no | no | no |
 | `CloseWrite` | `IN_CLOSE_WRITE` | no | `NOTE_CLOSE_WRITE` | no | no | no |
 | `CloseNoWrite` | `IN_CLOSE_NOWRITE` | no | `NOTE_CLOSE` | no | no | no |
 
-FSEvents, Windows and the polling backend have no way to see a file being
-opened. NetBSD reports opens and closes from NetBSD 10 on.
+kqueue learns of a new or vanished entry by listing its directory again, and
+the polling backend by scanning, so neither can tell a rename from a create or
+a delete. On macOS a path FSEvents flags as renamed is `MoveIn` when it exists
+and was not also flagged as created, and `MoveOut` when it is gone and was not
+also flagged as removed; otherwise `Create` or `Delete`. Windows reports a file
+moved in from outside the watched directory as added, so it arrives as
+`Create`. FSEvents, Windows and the polling backend have no way to see a file
+being opened. NetBSD reports opens and closes from NetBSD 10 on.
 
 ### Dynamic watches
 
