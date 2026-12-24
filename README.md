@@ -180,9 +180,9 @@ goroutine that reads `Events()`.
 | `WithKinds(kinds...)` | Report only the listed event kinds (default `Create`, `Modify`, `Delete`); see [Event kinds](#event-kinds) |
 | `WithFilter(fn)` | Custom predicate applied after pattern and kind filters |
 | `WithDebounce(d)` | Hold an event back until its kind and path have been quiet for `d`, and deliver only the last one |
-| `WithInitialEvents()` | Emit `Create` events for paths that already match when registered |
+| `WithInitialEvents()` | Emit `Create` events for paths that already match when registered; a path created or removed during that scan is reported by its own events only |
 | `WithBuffer(n)` | Events queued for a busy consumer before `ErrOverflow` (default 16384) |
-| `WithFlushOnly()` | Read changes from the OS only inside `Flush`; `Events()` stays empty |
+| `WithFlushOnly()` | Read changes from the OS only inside `Flush`, and once after the scan of `WithInitialEvents()`; `Events()` stays empty |
 
 ## Patterns
 

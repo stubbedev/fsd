@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -47,7 +48,8 @@ type Watcher struct {
 	be      backend
 	out     chan Event
 	errs    chan error
-	inject  chan rawEvent
+	begun   chan *initialScan
+	scanned chan *initialScan
 	done    chan struct{}
 	index   *specIndex
 	pruneFn pruneFunc
@@ -125,7 +127,8 @@ func newWatcher(openBackend func(kernelHints) (backend, error), opts ...Option) 
 		limit:      cfg.buffer,
 		out:        make(chan Event, min(cfg.buffer, eventChanSize)),
 		errs:       make(chan error, defaultErrorBuffer),
-		inject:     make(chan rawEvent, eventChanSize),
+		begun:      make(chan *initialScan),
+		scanned:    make(chan *initialScan),
 		done:       make(chan struct{}),
 		index:      newSpecIndex(),
 		registered: make(map[string]struct{}),
@@ -181,10 +184,17 @@ func (w *Watcher) Add(patterns ...string) error {
 	locateNew(specs)
 	w.index.add(specs)
 	change := w.plan.add(specs)
+	var scan *initialScan
+	if w.initial {
+		scan = w.beginScan()
+	}
 	if err := w.applyChange(change); err != nil {
 		w.index.remove(specs)
 		w.plan.revert(change)
 		w.restoreChange(change)
+		if w.initial {
+			w.endScan(scan)
+		}
 		return err
 	}
 	w.groups = append(w.groups, added...)
@@ -192,9 +202,7 @@ func (w *Watcher) Add(patterns ...string) error {
 		w.registered[g.raw] = struct{}{}
 	}
 	if w.initial {
-		w.wg.Go(func() {
-			w.emitInitial(flattenSpecs(added))
-		})
+		w.wg.Go(func() { w.emitInitial(scan, specs) })
 	}
 	return nil
 }
@@ -319,11 +327,12 @@ func (w *Watcher) recoverRoots() {
 	w.lost = nil
 	w.lostMu.Unlock()
 	for _, root := range lost {
+		scan := w.beginScan()
 		specs, err := w.relocate(root)
 		if err != nil {
 			w.reportError(fmt.Errorf(errRecoverRootMsg, root, err))
 		}
-		w.emitInitial(specs)
+		w.emitInitial(scan, specs)
 		w.recovering.Add(-1)
 	}
 }
@@ -614,37 +623,6 @@ func (c *coalescer) releaseAll(emit func(Event)) {
 	c.timerC = nil
 }
 
-type eventQueue struct {
-	items []Event
-	head  int
-	limit int
-}
-
-func (q *eventQueue) len() int { return len(q.items) - q.head }
-
-func (q *eventQueue) push(ev Event) bool {
-	if q.len() >= q.limit {
-		return false
-	}
-	if q.head > 0 && len(q.items) == cap(q.items) {
-		n := copy(q.items, q.items[q.head:])
-		clear(q.items[n:])
-		q.items = q.items[:n]
-		q.head = 0
-	}
-	q.items = append(q.items, ev)
-	return true
-}
-
-func (q *eventQueue) pop() {
-	q.items[q.head] = Event{}
-	q.head++
-	if q.head == len(q.items) {
-		q.items = q.items[:0]
-		q.head = 0
-	}
-}
-
 func (w *Watcher) pump() {
 	eventsCh := w.be.events()
 	errorsCh := w.be.errors()
@@ -653,7 +631,7 @@ func (w *Watcher) pump() {
 	if w.onFlush {
 		deliver, held = nil, w.limit
 	}
-	q := &eventQueue{limit: held}
+	q := &fifo[Event]{}
 	overflowed := false
 	var dropErr *DroppedErrorsError
 	enqueue := func(ev Event) {
@@ -664,9 +642,11 @@ func (w *Watcher) pump() {
 			default:
 			}
 		}
-		if !q.push(ev) {
+		if q.len() >= held {
 			overflowed = true
+			return
 		}
+		q.push(ev)
 	}
 	backendError := func(err error) {
 		if errors.Is(err, ErrOverflow) {
@@ -675,7 +655,11 @@ func (w *Watcher) pump() {
 		}
 		w.reportError(err)
 	}
+	var scans []*initialScan
 	handle := func(raw rawEvent) {
+		for _, scan := range scans {
+			scan.note(raw)
+		}
 		if raw.scope == scopeRootLost {
 			defer w.rootLost(raw.path)
 		}
@@ -693,12 +677,24 @@ func (w *Watcher) pump() {
 			enqueue(ev)
 		}
 	}
+	drainBackend := func() {
+		for {
+			select {
+			case raw := <-eventsCh:
+				handle(raw)
+			case err := <-errorsCh:
+				backendError(err)
+			default:
+				return
+			}
+		}
+	}
 	for {
 		var out chan<- Event
 		var next Event
 		if q.len() > 0 {
 			out = deliver
-			next = q.items[q.head]
+			next = *q.front()
 		}
 		var overflowCh chan<- error
 		if overflowed {
@@ -725,23 +721,18 @@ func (w *Watcher) pump() {
 		case dropCh <- dropErr:
 			w.droppedErrs.Add(-dropErr.Count)
 			dropErr = nil
-		case raw := <-w.inject:
-			handle(raw)
+		case scan := <-w.begun:
+			scans = append(scans, scan)
+		case scan := <-w.scanned:
+			drainBackend()
+			scans = slices.DeleteFunc(scans, func(running *initialScan) bool { return running == scan })
+			for _, path := range scan.unreported() {
+				handle(rawEvent{path: path, kind: Create, isDir: scan.found[path]})
+			}
 		case <-c.timerC:
 			c.release(time.Now(), enqueue)
 		case pending := <-w.flushReq:
-			for drained := false; !drained; {
-				select {
-				case raw := <-eventsCh:
-					handle(raw)
-				case err := <-errorsCh:
-					backendError(err)
-				case raw := <-w.inject:
-					handle(raw)
-				default:
-					drained = true
-				}
-			}
+			drainBackend()
 			c.releaseAll(enqueue)
 			for collected := false; !collected; {
 				select {
@@ -752,7 +743,7 @@ func (w *Watcher) pump() {
 				}
 			}
 			for ; q.len() > 0; q.pop() {
-				pending = append(pending, q.items[q.head])
+				pending = append(pending, *q.front())
 			}
 			if overflowed {
 				select {
@@ -772,26 +763,31 @@ func (w *Watcher) pump() {
 	}
 }
 
-func (w *Watcher) emitInitial(specs []*watchSpec) {
-	prune := w.pruneFn
-	found := make(map[string]bool)
+func (w *Watcher) beginScan() *initialScan {
+	scan := newInitialScan()
+	select {
+	case w.begun <- scan:
+	case <-w.done:
+	}
+	return scan
+}
+
+func (w *Watcher) endScan(scan *initialScan) {
+	select {
+	case w.scanned <- scan:
+	case <-w.done:
+	}
+}
+
+func (w *Watcher) emitInitial(scan *initialScan, specs []*watchSpec) {
 	for _, spec := range specs {
-		w.scanInitial(spec, prune, found)
+		w.scanInitial(spec, w.pruneFn, scan.found)
 	}
-	paths := make([]string, 0, len(found))
-	for path := range found {
-		if w.accepts(Create, path) {
-			paths = append(paths, path)
-		}
+	maps.DeleteFunc(scan.found, func(path string, _ bool) bool { return !w.accepts(Create, path) })
+	if err := w.be.flush(); err != nil && !errors.Is(err, ErrClosed) {
+		w.reportError(fmt.Errorf(errFlushMsg, err))
 	}
-	slices.Sort(paths)
-	for _, path := range paths {
-		select {
-		case w.inject <- rawEvent{path: path, kind: Create, isDir: found[path]}:
-		case <-w.done:
-			return
-		}
-	}
+	w.endScan(scan)
 }
 
 func (w *Watcher) scanInitial(spec *watchSpec, prune pruneFunc, found map[string]bool) {

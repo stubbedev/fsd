@@ -2,6 +2,7 @@ package fsd
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -34,6 +35,15 @@ func relUnder(root, path string, sep byte) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+func anyAncestor(path string, match func(dir string) bool) bool {
+	for dir := filepath.Dir(path); dir != path; path, dir = dir, filepath.Dir(dir) {
+		if match(dir) {
+			return true
+		}
+	}
+	return false
 }
 
 func joinPath(dir, name string) string {
