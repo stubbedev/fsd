@@ -488,10 +488,6 @@ func (b *inotifyBackend) extendLocked(root string, region watchRegion, entry roo
 	return ignoreGone(b.walkLocked(region.path, treeWalk{prune: entry.prune, bt: bt, onFile: b.ignoreFile, onDir: b.ignoreDir}))
 }
 
-func gone(err error) bool {
-	return errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR)
-}
-
 func ignoreGone(err error) error {
 	if gone(err) {
 		return nil

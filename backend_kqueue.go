@@ -26,6 +26,7 @@ const (
 	kqueueMaxPending   = 256
 	kqueueReadDirChunk = 256
 	kqueueWakeBufSize  = 64
+	kqueueMaxReopens   = 16
 	kqueueNodeMask     = unix.NOTE_WRITE | unix.NOTE_EXTEND | unix.NOTE_DELETE | unix.NOTE_RENAME | unix.NOTE_REVOKE
 	kqueueGoneMask     = unix.NOTE_DELETE | unix.NOTE_RENAME | unix.NOTE_REVOKE
 	kqueueWriteMask    = unix.NOTE_WRITE | unix.NOTE_EXTEND
@@ -36,6 +37,8 @@ const (
 	errKqueuePipe      = "create kqueue wake pipe: %w"
 	errKqueueOpen      = "open %q for watching: %w"
 	errKqueueRegister  = "register vnode watch %q: %w"
+	errKqueueIdentify  = "identify watched path %q: %w"
+	errKqueueReplaced  = "register vnode watch %q: replaced %d times meanwhile"
 	errKqueueKevent    = "wait for kqueue events: %w"
 	errKqueueReadDir   = "read watched directory %q: %w"
 )
@@ -68,6 +71,7 @@ type kqueueNode struct {
 	gen        uint64
 	submission uint64
 	listed     bool
+	lost       error
 	entries    map[string]kqueueEntry
 }
 
@@ -110,6 +114,8 @@ type kqueueBackend struct {
 	flushes    []chan struct{}
 	wakeBuf    []byte
 	receipts   []unix.Kevent_t
+	opened     unix.Stat_t
+	current    unix.Stat_t
 	dirQueue   []*kqueueNode
 	created    []kqueueCreated
 	loopBatch  batch
@@ -472,23 +478,52 @@ func (b *kqueueBackend) addNodeLocked(path string, isDir bool, bt *batch) (*kque
 		node.gen = b.gen
 		return node, nil
 	}
-	fd, err := unix.Open(path, kqueueOpenFlags, 0)
-	if err != nil {
-		return nil, fmt.Errorf(errKqueueOpen, path, err)
-	}
-	node := &kqueueNode{fd: fd, path: path, gen: b.gen, submission: b.submission}
-	notes := b.fileNotes
+	node := &kqueueNode{path: path, gen: b.gen, submission: b.submission}
 	if isDir {
 		node.entries = make(map[string]kqueueEntry)
-		notes = b.dirNotes
 	}
-	b.nodes[fd] = node
-	b.byPath[path] = node
-	b.changes = append(b.changes, unix.Kevent_t{Ident: uint64(fd), Filter: unix.EVFILT_VNODE, Flags: kqueueAddFlags | kqueueReceiptFlag, Fflags: notes}) //nolint:gosec // file descriptors are non-negative
+	if err := b.openNodeLocked(node); err != nil {
+		if gone(err) {
+			b.markGoneLocked(path)
+		}
+		return nil, err
+	}
 	if len(b.changes) == cap(b.changes) {
 		b.flushChangesLocked(bt)
 	}
 	return node, nil
+}
+
+func (b *kqueueBackend) openNodeLocked(node *kqueueNode) error {
+	fd, err := unix.Open(node.path, kqueueOpenFlags, 0)
+	if err != nil {
+		return fmt.Errorf(errKqueueOpen, node.path, err)
+	}
+	node.fd = fd
+	b.nodes[fd] = node
+	b.byPath[node.path] = node
+	notes := b.fileNotes
+	if node.entries != nil {
+		notes = b.dirNotes
+	}
+	b.changes = append(b.changes, unix.Kevent_t{Ident: uint64(fd), Filter: unix.EVFILT_VNODE, Flags: kqueueAddFlags | kqueueReceiptFlag, Fflags: notes}) //nolint:gosec // file descriptors are non-negative
+	return nil
+}
+
+func (b *kqueueBackend) replacedLocked(node *kqueueNode) (bool, error) {
+	if err := unix.Fstat(node.fd, &b.opened); err != nil {
+		return false, fmt.Errorf(errKqueueIdentify, node.path, err)
+	}
+	if err := unix.Stat(node.path, &b.current); err != nil {
+		return false, fmt.Errorf(errKqueueIdentify, node.path, err)
+	}
+	if b.opened.Dev == b.current.Dev && b.opened.Ino == b.current.Ino {
+		return false, nil
+	}
+	if b.opened.Mode&unix.S_IFMT != b.current.Mode&unix.S_IFMT {
+		return false, fmt.Errorf(errKqueueIdentify, node.path, unix.ENOENT)
+	}
+	return true, nil
 }
 
 func (b *kqueueBackend) watchFileLocked(path string, bt *batch) {
@@ -528,23 +563,65 @@ func (b *kqueueBackend) watchEntriesLocked(dir *kqueueNode, kw kqueueWalk) {
 }
 
 func (b *kqueueBackend) flushChangesLocked(bt *batch) {
-	if len(b.changes) == 0 {
+	for reopens := 0; len(b.changes) > 0; reopens++ {
+		kqueueRegister(b.kq, b.changes, b.receipts)
+		b.submission++
+		submitted := b.changes
+		b.changes = b.changes[:0]
+		for _, change := range submitted {
+			node := b.nodes[int(change.Ident)] //nolint:gosec // idents are file descriptors
+			if node == nil {
+				continue
+			}
+			if err := b.confirmLocked(node, change.Data, reopens); err != nil {
+				b.loseNodeLocked(node, err, bt)
+			}
+		}
+	}
+}
+
+func (b *kqueueBackend) confirmLocked(node *kqueueNode, errno int64, reopens int) error {
+	if errno != 0 {
+		return fmt.Errorf(errKqueueRegister, node.path, syscall.Errno(errno)) //nolint:gosec // kevent data carries a non-negative errno
+	}
+	replaced, err := b.replacedLocked(node)
+	if err != nil || !replaced {
+		return err
+	}
+	if reopens == kqueueMaxReopens {
+		b.markGoneLocked(node.path)
+		return fmt.Errorf(errKqueueReplaced, node.path, reopens)
+	}
+	b.removeNodeLocked(node)
+	return b.openNodeLocked(node)
+}
+
+func (b *kqueueBackend) loseNodeLocked(node *kqueueNode, err error, bt *batch) {
+	node.lost = err
+	bt.failUnlessGone(err)
+	if gone(err) {
+		b.markGoneLocked(node.path)
+	}
+	if b.nodes[node.fd] == node {
+		b.removeNodeLocked(node)
+	}
+}
+
+func (b *kqueueBackend) awaitsRescanLocked(path string) bool {
+	parent, ok := b.byPath[filepath.Dir(path)]
+	return ok && parent.entries[filepath.Base(path)].gone
+}
+
+func (b *kqueueBackend) markGoneLocked(path string) {
+	parent, ok := b.byPath[filepath.Dir(path)]
+	if !ok {
 		return
 	}
-	kqueueRegister(b.kq, b.changes, b.receipts)
-	for i := range b.changes {
-		change := &b.changes[i]
-		if change.Data == 0 {
-			continue
-		}
-		fd := int(change.Ident) //nolint:gosec // idents are file descriptors
-		if node := b.nodes[fd]; node != nil {
-			bt.fail(fmt.Errorf(errKqueueRegister, node.path, syscall.Errno(change.Data))) //nolint:gosec // kevent data carries a non-negative errno
-			b.removeNodeLocked(node)
-		}
+	name := filepath.Base(path)
+	if entry, ok := parent.entries[name]; ok {
+		entry.gone = true
+		parent.entries[name] = entry
 	}
-	b.changes = b.changes[:0]
-	b.submission++
 }
 
 func (b *kqueueBackend) registerLocked(node *kqueueNode, bt *batch) {
@@ -604,7 +681,9 @@ func (b *kqueueBackend) walkQueuedLocked(queue []*kqueueNode, kw kqueueWalk) {
 		}
 		var err error
 		queue, err = b.listDirLocked(queue[next], kw, queue)
-		kw.bt.failUnlessGone(err)
+		if queue[next].lost == nil {
+			kw.bt.failUnlessGone(err)
+		}
 	}
 	clear(queue)
 	b.dirQueue = queue[:0]
@@ -633,6 +712,9 @@ func (b *kqueueBackend) listDirLocked(dir *kqueueNode, kw kqueueWalk, queue []*k
 		return b.remarkDirLocked(dir, kw, queue), nil
 	}
 	b.registerLocked(dir, kw.bt)
+	if dir.lost != nil {
+		return queue, dir.lost
+	}
 	dir.listed = true
 	err := b.readDirLocked(dir.path, func(name string, isDir, regular bool) {
 		path := joinPath(dir.path, name)
@@ -715,11 +797,16 @@ func (b *kqueueBackend) dirGoneLocked(node *kqueueNode, bt *batch) {
 		bt.addRootDeletion(path, scopeRootLost)
 		return
 	}
+	if b.awaitsRescanLocked(path) {
+		return
+	}
 	var st unix.Stat_t
 	if err := unix.Stat(path, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR {
 		if _, parentWatched := b.byPath[filepath.Dir(path)]; !parentWatched {
 			b.deleteTreeLocked(path, true, bt)
+			return
 		}
+		b.markGoneLocked(path)
 		return
 	}
 	prune, ok := b.roots.pruneFor(path)
@@ -795,19 +882,11 @@ func (b *kqueueBackend) fileEventLocked(node *kqueueNode, fflags uint32, bt *bat
 		bt.add(path, Modify, false)
 		return
 	}
-	parent, ok := b.byPath[filepath.Dir(path)]
-	if !ok || parent.entries == nil {
-		return
-	}
-	name := filepath.Base(path)
-	if entry, ok := parent.entries[name]; ok {
-		entry.gone = true
-		parent.entries[name] = entry
-	}
+	b.markGoneLocked(path)
 }
 
 func (bt *batch) failUnlessGone(err error) {
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err != nil && !gone(err) {
 		bt.fail(err)
 	}
 }

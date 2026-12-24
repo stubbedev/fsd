@@ -2,7 +2,16 @@
 
 package fsd
 
-import "path/filepath"
+import (
+	"errors"
+	"path/filepath"
+
+	"golang.org/x/sys/unix"
+)
+
+func gone(err error) bool {
+	return errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR)
+}
 
 func (r rootSet) pruneFor(path string) (pruneFunc, bool) {
 	entry, ok := r.above(path, "")
