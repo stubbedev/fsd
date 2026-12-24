@@ -63,11 +63,12 @@ type kqueueEntry struct {
 }
 
 type kqueueNode struct {
-	fd      int
-	path    string
-	gen     uint64
-	listed  bool
-	entries map[string]kqueueEntry
+	fd         int
+	path       string
+	gen        uint64
+	submission uint64
+	listed     bool
+	entries    map[string]kqueueEntry
 }
 
 type kqueueCreated struct {
@@ -101,13 +102,14 @@ type kqueueBackend struct {
 	gen        uint64
 	closed     bool
 	changes    []unix.Kevent_t
+	submission uint64
 	closing    []int
 	pulled     bool
 	pullEvents []unix.Kevent_t
 	flushes    []chan struct{}
 	wakeBuf    []byte
 	receipts   []unix.Kevent_t
-	dirStack   []*kqueueNode
+	dirQueue   []*kqueueNode
 	created    []kqueueCreated
 	loopBatch  batch
 	adoptFile  func(path string)
@@ -420,6 +422,8 @@ func (b *kqueueBackend) absentLocked(path string) bool {
 
 func (b *kqueueBackend) extendLocked(regions []watchRegion, kw kqueueWalk) error {
 	defer b.flushChangesLocked(kw.bt)
+	queue := b.dirQueue[:0]
+	defer func() { b.walkQueuedLocked(queue, kw) }()
 	for _, region := range regions {
 		dir, ok := b.byPath[region.dir()]
 		if !ok || dir.entries == nil {
@@ -433,7 +437,8 @@ func (b *kqueueBackend) extendLocked(regions []watchRegion, kw kqueueWalk) error
 		case regionDir:
 			b.watchEntriesLocked(dir, kw)
 		case regionTree:
-			if err := b.walkLocked(region.path, kw); err != nil {
+			var err error
+			if queue, err = b.listRootLocked(region.path, kw, queue); err != nil {
 				return err
 			}
 		}
@@ -468,7 +473,7 @@ func (b *kqueueBackend) addNodeLocked(path string, isDir bool, bt *batch) (*kque
 	if err != nil {
 		return nil, fmt.Errorf(errKqueueOpen, path, err)
 	}
-	node := &kqueueNode{fd: fd, path: path, gen: b.gen}
+	node := &kqueueNode{fd: fd, path: path, gen: b.gen, submission: b.submission}
 	notes := b.fileNotes
 	if isDir {
 		node.entries = make(map[string]kqueueEntry)
@@ -487,9 +492,8 @@ func (b *kqueueBackend) watchFileLocked(path string, bt *batch) {
 	if !b.hints.acceptsFile(path) {
 		return
 	}
-	if _, err := b.addNodeLocked(path, false, bt); err != nil && !errors.Is(err, os.ErrNotExist) {
-		bt.fail(err)
-	}
+	_, err := b.addNodeLocked(path, false, bt)
+	bt.failUnlessGone(err)
 }
 
 func (b *kqueueBackend) watchPrunedDirLocked(path string, bt *batch) {
@@ -498,9 +502,7 @@ func (b *kqueueBackend) watchPrunedDirLocked(path string, bt *batch) {
 	}
 	node, err := b.addNodeLocked(path, true, bt)
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			bt.fail(err)
-		}
+		bt.failUnlessGone(err)
 		return
 	}
 	node.listed = false
@@ -539,6 +541,13 @@ func (b *kqueueBackend) flushChangesLocked(bt *batch) {
 		}
 	}
 	b.changes = b.changes[:0]
+	b.submission++
+}
+
+func (b *kqueueBackend) registerLocked(node *kqueueNode, bt *batch) {
+	if node.submission == b.submission {
+		b.flushChangesLocked(bt)
+	}
 }
 
 func (b *kqueueBackend) removeNodeLocked(node *kqueueNode) {
@@ -566,39 +575,61 @@ func (b *kqueueBackend) sweepLocked(root string) {
 }
 
 func (b *kqueueBackend) walkLocked(root string, kw kqueueWalk) error {
-	if kw.prune(root) {
-		b.watchPrunedDirLocked(root, kw.bt)
-		return nil
-	}
-	node, err := b.addNodeLocked(root, true, kw.bt)
+	queue, err := b.listRootLocked(root, kw, b.dirQueue[:0])
 	if err != nil {
 		return err
 	}
-	stack := append(b.dirStack[:0], node)
-	first := true
-	for len(stack) > 0 {
-		dir := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		stack, err = b.listDirLocked(dir, kw, stack)
-		if err != nil {
-			if first {
-				b.dirStack = stack[:0]
-				return err
-			}
-			if !errors.Is(err, os.ErrNotExist) {
-				kw.bt.fail(err)
-			}
-		}
-		first = false
-	}
-	b.dirStack = stack[:0]
+	b.walkQueuedLocked(queue, kw)
 	return nil
 }
 
-func (b *kqueueBackend) listDirLocked(dir *kqueueNode, kw kqueueWalk, stack []*kqueueNode) ([]*kqueueNode, error) {
-	if dir.listed {
-		return b.remarkDirLocked(dir, kw, stack), nil
+func (b *kqueueBackend) listRootLocked(root string, kw kqueueWalk, queue []*kqueueNode) ([]*kqueueNode, error) {
+	queued := len(queue)
+	queue, err := b.enterDirLocked(root, kw, queue)
+	if err != nil || len(queue) == queued {
+		return queue, err
 	}
+	return b.listDirLocked(queue[queued], kw, queue[:queued])
+}
+
+func (b *kqueueBackend) walkQueuedLocked(queue []*kqueueNode, kw kqueueWalk) {
+	levelEnd := 0
+	for next := 0; next < len(queue); next++ {
+		if next == levelEnd {
+			levelEnd = len(queue)
+			slices.Reverse(queue[next:])
+		}
+		var err error
+		queue, err = b.listDirLocked(queue[next], kw, queue)
+		kw.bt.failUnlessGone(err)
+	}
+	clear(queue)
+	b.dirQueue = queue[:0]
+}
+
+func (b *kqueueBackend) enterDirLocked(path string, kw kqueueWalk, queue []*kqueueNode) ([]*kqueueNode, error) {
+	if kw.prune(path) {
+		b.watchPrunedDirLocked(path, kw.bt)
+		return queue, nil
+	}
+	node, err := b.addNodeLocked(path, true, kw.bt)
+	if err != nil {
+		return queue, err
+	}
+	return append(queue, node), nil
+}
+
+func (b *kqueueBackend) enterFoundDirLocked(path string, kw kqueueWalk, queue []*kqueueNode) []*kqueueNode {
+	queue, err := b.enterDirLocked(path, kw, queue)
+	kw.bt.failUnlessGone(err)
+	return queue
+}
+
+func (b *kqueueBackend) listDirLocked(dir *kqueueNode, kw kqueueWalk, queue []*kqueueNode) ([]*kqueueNode, error) {
+	if dir.listed {
+		return b.remarkDirLocked(dir, kw, queue), nil
+	}
+	b.registerLocked(dir, kw.bt)
 	dir.listed = true
 	err := b.readDirLocked(dir.path, func(name string, isDir, regular bool) {
 		path := joinPath(dir.path, name)
@@ -611,56 +642,33 @@ func (b *kqueueBackend) listDirLocked(dir *kqueueNode, kw kqueueWalk, stack []*k
 			return
 		}
 		kw.onDir(path)
-		if kw.prune(path) {
-			b.watchPrunedDirLocked(path, kw.bt)
-			return
-		}
-		child, err := b.addNodeLocked(path, true, kw.bt)
-		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				kw.bt.fail(err)
-			}
-			return
-		}
-		stack = append(stack, child)
+		queue = b.enterFoundDirLocked(path, kw, queue)
 	})
 	if err != nil {
-		return stack, err
+		return queue, err
 	}
 	for name, entry := range dir.entries {
 		if entry.seen != b.gen {
 			delete(dir.entries, name)
 		}
 	}
-	return stack, nil
+	return queue, nil
 }
 
-func (b *kqueueBackend) remarkDirLocked(dir *kqueueNode, kw kqueueWalk, stack []*kqueueNode) []*kqueueNode {
+func (b *kqueueBackend) remarkDirLocked(dir *kqueueNode, kw kqueueWalk, queue []*kqueueNode) []*kqueueNode {
 	for name, entry := range dir.entries {
 		if entry.gone {
 			continue
 		}
 		path := joinPath(dir.path, name)
-		if !entry.isDir {
-			if entry.regular {
-				b.watchFileLocked(path, kw.bt)
-			}
-			continue
+		switch {
+		case entry.isDir:
+			queue = b.enterFoundDirLocked(path, kw, queue)
+		case entry.regular:
+			b.watchFileLocked(path, kw.bt)
 		}
-		if kw.prune(path) {
-			b.watchPrunedDirLocked(path, kw.bt)
-			continue
-		}
-		child, err := b.addNodeLocked(path, true, kw.bt)
-		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				kw.bt.fail(err)
-			}
-			continue
-		}
-		stack = append(stack, child)
 	}
-	return stack
+	return queue
 }
 
 func (b *kqueueBackend) readDirLocked(dir string, visit func(name string, isDir, regular bool)) error {
@@ -718,9 +726,7 @@ func (b *kqueueBackend) dirGoneLocked(node *kqueueNode, bt *batch) {
 	}
 	bt.add(path, Create, true)
 	b.gen++
-	if err := b.walkLocked(path, kqueueWalk{prune: prune, bt: bt, onFile: b.adoptFile, onDir: b.adoptDir}); err != nil && !errors.Is(err, os.ErrNotExist) {
-		bt.fail(err)
-	}
+	bt.failUnlessGone(b.walkLocked(path, kqueueWalk{prune: prune, bt: bt, onFile: b.adoptFile, onDir: b.adoptDir}))
 }
 
 func (b *kqueueBackend) rescanLocked(dir *kqueueNode, bt *batch) {
@@ -745,9 +751,7 @@ func (b *kqueueBackend) rescanLocked(dir *kqueueNode, bt *batch) {
 	if err != nil {
 		clear(created)
 		b.created = created[:0]
-		if !errors.Is(err, os.ErrNotExist) {
-			bt.fail(err)
-		}
+		bt.failUnlessGone(err)
 		return
 	}
 	for name, entry := range dir.entries {
@@ -759,18 +763,18 @@ func (b *kqueueBackend) rescanLocked(dir *kqueueNode, bt *batch) {
 		delete(dir.entries, name)
 	}
 	adopt := kqueueWalk{prune: prune, bt: bt, onFile: b.adoptFile, onDir: b.adoptDir}
+	queue := b.dirQueue[:0]
 	for _, c := range created {
 		path := joinPath(dir.path, c.name)
 		bt.add(path, Create, c.isDir)
 		switch {
 		case c.isDir:
-			if err := b.walkLocked(path, adopt); err != nil && !errors.Is(err, os.ErrNotExist) {
-				bt.fail(err)
-			}
+			queue = b.enterFoundDirLocked(path, adopt, queue)
 		case c.regular:
 			b.watchFileLocked(path, bt)
 		}
 	}
+	b.walkQueuedLocked(queue, adopt)
 	clear(created)
 	b.created = created[:0]
 }
@@ -796,6 +800,12 @@ func (b *kqueueBackend) fileEventLocked(node *kqueueNode, fflags uint32, bt *bat
 	if entry, ok := parent.entries[name]; ok {
 		entry.gone = true
 		parent.entries[name] = entry
+	}
+}
+
+func (bt *batch) failUnlessGone(err error) {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		bt.fail(err)
 	}
 }
 
