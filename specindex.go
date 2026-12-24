@@ -126,7 +126,7 @@ func (idx *specIndex) needsDir(dirSlash string) bool {
 	return false
 }
 
-func (idx *specIndex) modifiesChildren(dirSlash string) bool {
+func (idx *specIndex) watchesChildren(dirSlash string) bool {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 	for dir, ok := dirSlash, true; ok; dir, ok = parentSlash(dir) {

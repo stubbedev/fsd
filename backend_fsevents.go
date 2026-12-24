@@ -20,6 +20,8 @@ import (
 
 const exactFlush = false
 
+const backendName = "FSEvents"
+
 const nestRoots = false
 
 const (
@@ -35,12 +37,16 @@ const (
 	fseventsKernelDropped  = 0x00000004
 	fseventsItemCreated    = 0x00000100
 	fseventsItemRemoved    = 0x00000200
+	fseventsItemInodeMeta  = 0x00000400
 	fseventsItemRenamed    = 0x00000800
 	fseventsItemModified   = 0x00001000
+	fseventsItemFinderInfo = 0x00002000
+	fseventsItemOwner      = 0x00004000
+	fseventsItemXattr      = 0x00008000
 	fseventsItemIsDir      = 0x00020000
 	fseventsDroppedMask    = fseventsMustScanSubs | fseventsUserDropped | fseventsKernelDropped
-	fseventsItemMask       = fseventsMovedMask | fseventsItemModified
 	fseventsMovedMask      = fseventsItemCreated | fseventsItemRemoved | fseventsItemRenamed
+	fseventsAttribMask     = fseventsItemInodeMeta | fseventsItemFinderInfo | fseventsItemOwner | fseventsItemXattr
 	fseventsWakeBufSize    = 1
 	fseventsPipeName       = "fsevents"
 	cfStringEncodingUTF8   = 0x08000100
@@ -67,6 +73,13 @@ const (
 
 //go:linkname libcCall syscall.syscall6
 func libcCall(fn, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2 uintptr, err syscall.Errno)
+
+var fseventsKindBits = kindBits{
+	Modify: fseventsItemModified,
+	Attrib: fseventsAttribMask,
+}
+
+var supportedKinds = fseventsKindBits.reported()
 
 var (
 	dlopenAddr           uintptr
@@ -255,6 +268,7 @@ type fseventsBackend struct {
 	closed bool
 
 	births    fseventsBirths
+	itemMask  uint32
 	loopBatch batch
 	records   []fseventsRecord
 	dirStack  []string
@@ -288,6 +302,7 @@ func newBackend(hints kernelHints) (backend, error) {
 		wakeR:     os.NewFile(uintptr(pipe[0]), fseventsPipeName),
 		wakeW:     os.NewFile(uintptr(pipe[1]), fseventsPipeName),
 		lastID:    fseventsSinceNow,
+		itemMask:  fseventsMovedMask | fseventsKindBits.mask(hints.kinds()),
 		loopBatch: batch{accepts: hints.accepts},
 	}
 	b.snapshot.Store(&[]fseventsRoot{})
@@ -353,7 +368,7 @@ func (b *fseventsBackend) copyBatch() {
 	records := b.records[:0]
 	for i, p := range paths {
 		f := flags[i]
-		if f&(fseventsDroppedMask|fseventsItemMask) == 0 {
+		if f&(fseventsDroppedMask|b.itemMask) == 0 {
 			continue
 		}
 		records = append(records, fseventsRecord{path: unix.BytePtrToString(p), flags: f, id: ids[i]})
@@ -552,7 +567,7 @@ func withoutHistory(st *unix.Stat_t, flags uint32, root *fseventsRoot) uint32 {
 		flags &^= fseventsItemCreated
 	}
 	if root.predates(max(st.Mtim.Nano(), st.Ctim.Nano())) {
-		flags &^= fseventsItemModified | fseventsItemRenamed
+		flags &^= fseventsItemModified | fseventsItemRenamed | fseventsAttribMask
 	}
 	return flags
 }
@@ -566,13 +581,11 @@ func (r *fseventsRoot) predates(changed int64) bool {
 
 func (b *fseventsBackend) classify(path string, f uint32, st *unix.Stat_t, prune pruneFunc, bt *batch) {
 	isDir := f&fseventsItemIsDir != 0
-	modified := f&fseventsItemModified != 0 && !isDir
+	changed := fseventsKindBits.kinds(f)
 	moved := f & fseventsMovedMask
 	switch {
 	case moved == 0:
-		if modified {
-			bt.add(path, Modify, false)
-		}
+		bt.addKinds(path, changed, isDir)
 	case moved == fseventsItemRemoved, moved != fseventsItemCreated && st == nil:
 		b.births.forget(path)
 		bt.add(path, Delete, isDir)
@@ -583,8 +596,6 @@ func (b *fseventsBackend) classify(path string, f uint32, st *unix.Stat_t, prune
 				b.dirStack = adoptTree(path, prune, bt, b.dirStack)
 			}
 		}
-		if modified {
-			bt.add(path, Modify, false)
-		}
+		bt.addKinds(path, changed, isDir)
 	}
 }

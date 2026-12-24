@@ -1,5 +1,10 @@
 package fsd
 
+import (
+	"fmt"
+	"runtime"
+)
+
 const (
 	defaultErrorBuffer = 64
 	backendEventBuffer = 64
@@ -24,12 +29,20 @@ type rawEvent struct {
 type pruneFunc func(dir string) bool
 
 type kernelHints interface {
-	modifiesChildren(dir string) bool
+	kinds() kindSet
+	watchesChildren(dir string) bool
 	eachLiteralFile(dir string, fn func(name string))
 	watchesFile(path string) bool
-	reportsModify() bool
 	accepts(kind EventKind, path string) bool
+	acceptsFile(path string) bool
 	flushOnly() bool
+}
+
+func checkKinds(kinds kindSet) error {
+	for k := range (kinds &^ supportedKinds).each {
+		return fmt.Errorf(errKindUnsupportedMsg, k, backendName, runtime.GOOS, ErrUnsupportedKind)
+	}
+	return nil
 }
 
 type regionKind uint8
@@ -64,6 +77,12 @@ type batch struct {
 func (bt *batch) add(path string, kind EventKind, isDir bool) {
 	if bt.accepts(kind, path) {
 		bt.events = append(bt.events, rawEvent{path: path, kind: kind, isDir: isDir})
+	}
+}
+
+func (bt *batch) addKinds(path string, kinds kindSet, isDir bool) {
+	for k := range kinds.reportable(isDir).each {
+		bt.add(path, k, isDir)
 	}
 }
 

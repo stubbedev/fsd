@@ -16,6 +16,10 @@ import (
 
 const exactFlush = true
 
+const backendName = "polling"
+
+const supportedKinds = defaultKinds | 1<<Attrib
+
 const nestRoots = true
 
 const (
@@ -27,6 +31,35 @@ type pollEntry struct {
 	isDir bool
 	size  int64
 	mod   time.Time
+	meta  pollMeta
+}
+
+type pollMeta struct {
+	mode   uint64
+	links  uint64
+	owner  pollOwner
+	change int64
+}
+
+func pollEntryOf(info fs.FileInfo) pollEntry {
+	meta := pollStat(info)
+	if info.IsDir() {
+		meta.links = 0
+	}
+	return pollEntry{isDir: info.IsDir(), size: info.Size(), mod: info.ModTime(), meta: meta}
+}
+
+func (e pollEntry) changes(prev pollEntry) kindSet {
+	var kinds kindSet
+	written := prev.size != e.size || !prev.mod.Equal(e.mod)
+	if written {
+		kinds |= 1 << Modify
+	}
+	if prev.meta.mode != e.meta.mode || prev.meta.links != e.meta.links || prev.meta.owner != e.meta.owner ||
+		!written && prev.meta.change != e.meta.change {
+		kinds |= 1 << Attrib
+	}
+	return kinds
 }
 
 type pollSnapshot map[string]pollEntry
@@ -157,7 +190,7 @@ func statInto(snap pollSnapshot, path string) error {
 	if err != nil {
 		return fmt.Errorf(errPollScanMsg, path, err)
 	}
-	snap[path] = pollEntry{isDir: info.IsDir(), size: info.Size(), mod: info.ModTime()}
+	snap[path] = pollEntryOf(info)
 	return nil
 }
 
@@ -173,7 +206,7 @@ func scanInto(snap pollSnapshot, root pollRoot, visited func(dir string, err err
 			continue
 		}
 		path := joinPath(root.path, entry.Name())
-		snap[path] = pollEntry{isDir: entry.IsDir(), size: info.Size(), mod: info.ModTime()}
+		snap[path] = pollEntryOf(info)
 		if entry.IsDir() && root.subtree && !root.prune(path) {
 			scanInto(snap, pollRoot{path: path, prune: root.prune, subtree: true}, visited)
 		}
@@ -267,8 +300,8 @@ func (b *pollBackend) scanLocked() bool {
 		case prev.isDir != entry.isDir:
 			bt.add(path, Delete, prev.isDir)
 			bt.add(path, Create, entry.isDir)
-		case !entry.isDir && (prev.size != entry.size || !prev.mod.Equal(entry.mod)):
-			bt.add(path, Modify, false)
+		default:
+			bt.addKinds(path, entry.changes(prev), entry.isDir)
 		}
 	}
 	for path, prev := range b.snap {

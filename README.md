@@ -3,7 +3,8 @@
 File system delta: a low overhead file watching library for Go.
 
 `fsd` turns native operating system change notifications into a filtered stream of
-create, modify and delete events. It is meant to be imported by other Go programs
+create, modify and delete events, and on request attribute changes, opens and
+closes. It is meant to be imported by other Go programs
 and has no dependencies beyond `golang.org/x/sys`. It never needs cgo.
 
 ## Backends
@@ -60,6 +61,40 @@ func main() {
 rename is reported as a delete of the old path followed by a create of the new
 path. Directory events carry `IsDir = true`, so a new subfolder anywhere under a
 watched tree arrives as a `Create` event with `IsDir` set to true.
+
+### Event kinds
+
+`WithKinds` picks the kinds a watcher reports. Without it a watcher reports
+`Create`, `Modify` and `Delete`, and the kernel is asked only for what those
+need. Every other kind is asked of the kernel only when it is listed, and only
+for the directories and files whose patterns need it.
+
+| Kind | `String()` | Reported when |
+| --- | --- | --- |
+| `Create` | `create` | a path appears, or is renamed into place |
+| `Modify` | `modify` | a file's contents are written |
+| `Delete` | `delete` | a path disappears, or is renamed away |
+| `Attrib` | `attrib` | the metadata of a file or directory changes: permissions, owner, ACLs, extended attributes, timestamps set explicitly, a file's link count |
+| `Open` | `open` | a file is opened |
+| `CloseWrite` | `close-write` | a file opened for writing is closed |
+| `CloseNoWrite` | `close-nowrite` | a file opened without write access is closed |
+
+`Open`, `CloseWrite` and `CloseNoWrite` are reported for files, never for
+directories; `Modify` neither. Where a backend cannot report a kind, `New`
+fails with an error matching `fsd.ErrUnsupportedKind` that names the kind, the
+backend and the operating system, rather than watching for events that never
+come:
+
+| Kind | Linux | macOS | FreeBSD, NetBSD | OpenBSD, DragonFly BSD | Windows | Polling |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Create`, `Modify`, `Delete` | yes | yes | yes | yes | yes | yes |
+| `Attrib` | `IN_ATTRIB` | `ItemInodeMetaMod`, `ItemChangeOwner`, `ItemXattrMod`, `ItemFinderInfoMod` | `NOTE_ATTRIB`, `NOTE_LINK` | `NOTE_ATTRIB`, `NOTE_LINK` | `FILE_NOTIFY_CHANGE_ATTRIBUTES`, `FILE_NOTIFY_CHANGE_SECURITY` | mode, owner, link count, change time |
+| `Open` | `IN_OPEN` | no | `NOTE_OPEN` | no | no | no |
+| `CloseWrite` | `IN_CLOSE_WRITE` | no | `NOTE_CLOSE_WRITE` | no | no | no |
+| `CloseNoWrite` | `IN_CLOSE_NOWRITE` | no | `NOTE_CLOSE` | no | no | no |
+
+FSEvents, Windows and the polling backend have no way to see a file being
+opened. NetBSD reports opens and closes from NetBSD 10 on.
 
 ### Dynamic watches
 
@@ -124,7 +159,7 @@ goroutine that reads `Events()`.
 | `WithPaths(patterns...)` | Watch patterns or literal paths |
 | `WithInclude(patterns...)` | Keep only events matching at least one pattern |
 | `WithExclude(patterns...)` | Drop events matching any pattern |
-| `WithKinds(kinds...)` | Keep only the listed event kinds |
+| `WithKinds(kinds...)` | Report only the listed event kinds (default `Create`, `Modify`, `Delete`); see [Event kinds](#event-kinds) |
 | `WithFilter(fn)` | Custom predicate applied after pattern and kind filters |
 | `WithDebounce(d)` | Hold an event back until its kind and path have been quiet for `d`, and deliver only the last one |
 | `WithInitialEvents()` | Emit `Create` events for paths that already match when registered |
@@ -164,9 +199,10 @@ the BSDs are never watched.
 ## Platform notes
 
 - Linux: one inotify watch is kept per directory, read through the Go runtime
-  poller. A directory asks the kernel for writes only when a pattern can match
-  a file in it and `Modify` is wanted; a literal file path gets a watch on the
-  file itself, so writes to its neighbours never leave the kernel. New directories are watched as soon as they appear; directories
+  poller. A directory asks the kernel for writes, attribute changes, opens or
+  closes only when a pattern can match a file in it and that kind is wanted; a
+  literal file path gets a watch on the file itself, so its neighbours' events
+  never leave the kernel. New directories are watched as soon as they appear; directories
   moved in with existing contents produce create events for the contents.
   Queue overflow reports `fsd.ErrOverflow` and re-arms watches.
 - macOS: one FSEvents stream covers every watch root, with no per-file
@@ -179,20 +215,32 @@ the BSDs are never watched.
   is added, one `lstat` drops a creation of a path born before the root and a
   modification or rename of a path last changed before it.
 - BSD: kqueue requires an open descriptor per watched directory, and one per
-  regular file whose writes a pattern asks for. Directory changes are detected by comparing directory listings.
+  regular file a pattern asks `Modify`, `Attrib`, `Open`, `CloseWrite` or
+  `CloseNoWrite` for. Devices and FIFOs are never opened for watching, since
+  opening one has effects of its own, so only regular files report those kinds.
+  kqueue merges repeated notes on one file between two reads: a file opened
+  twice before fsd reads the queue is reported as opened once. Directory changes are detected by comparing directory listings.
   Registrations are batched into one `kevent` call where the OS supports
   `EV_RECEIPT`.
 - Windows: one `ReadDirectoryChangesExW` handle per watch root, recursive only
   when a pattern can match below the root's direct children. Nested roots
   share their topmost root's handle, because an open handle on a directory
   stops its ancestors from being renamed. Write notifications are only
-  requested when `Modify` is wanted. Handles are all
+  requested when `Modify` is wanted, attribute and security notifications only
+  when `Attrib` is. Windows reports both as one "modified" action; when a
+  watcher wants both, a change is `Attrib` if it moved the file's change time
+  past its last-write time, and `Modify` otherwise. A write that extends a file
+  before its timestamps are updated, soon after an attribute change, can
+  therefore be reported as `Attrib`. Handles are all
   completed through a single I/O completion port. Each notification carries
   the file attributes, so `IsDir` needs no extra lookups. Windows may report an
   8.3 short name beneath a root; it is expanded, unless the entry that has it is
   already gone. Requires Windows 10
   1709 or later.
-- The polling fallback scans once per second. Build with `-tags fsd_poll` to
+- The polling fallback scans once per second. It reports `Attrib` when a
+  path's mode, owner or link count changes, or its change time moves while its
+  size and modification time stay put; on Windows it compares file attributes
+  other than the archive bit, which every write sets. Build with `-tags fsd_poll` to
   use it on any platform, for example on network filesystems where kernel
   notifications do not fire.
 - When the directory a pattern is rooted at is deleted or moved away, a delete

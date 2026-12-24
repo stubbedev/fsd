@@ -22,6 +22,7 @@ import (
 const (
 	winNameMask          = windows.FILE_NOTIFY_CHANGE_FILE_NAME | windows.FILE_NOTIFY_CHANGE_DIR_NAME
 	winModifyMask        = windows.FILE_NOTIFY_CHANGE_LAST_WRITE | windows.FILE_NOTIFY_CHANGE_SIZE
+	winAttribMask        = windows.FILE_NOTIFY_CHANGE_ATTRIBUTES | windows.FILE_NOTIFY_CHANGE_SECURITY
 	winOpenFlags         = windows.FILE_FLAG_BACKUP_SEMANTICS | windows.FILE_FLAG_OVERLAPPED
 	winReadBufSize       = 64 * 1024
 	winPathScratchSize   = 512
@@ -38,6 +39,8 @@ const (
 	winUTF16PairSize     = 2 * winUTF16UnitSize
 	winExtNextOffset     = 0
 	winExtActionOffset   = 4
+	winExtWrittenOffset  = 16
+	winExtChangedOffset  = 24
 	winExtAttrsOffset    = 56
 	winExtNameLenOffset  = 80
 	winExtNameOffset     = 84
@@ -52,7 +55,18 @@ const (
 
 const exactFlush = true
 
+const backendName = "ReadDirectoryChangesExW"
+
 const nestRoots = false
+
+var winKindBits = kindBits{
+	Modify: winModifyMask,
+	Attrib: winAttribMask,
+}
+
+var supportedKinds = winKindBits.reported()
+
+const winModifiedKinds = kindSet(1<<Modify | 1<<Attrib)
 
 var procReadDirectoryChangesExW = windows.NewLazySystemDLL(winKernel32).NewProc(winReadChangesExName)
 
@@ -72,6 +86,7 @@ type winRoot struct {
 type windowsBackend struct {
 	sink
 	mask      uint32
+	modified  kindSet
 	port      windows.Handle
 	closeOnce sync.Once
 	wg        sync.WaitGroup
@@ -99,13 +114,10 @@ func newBackend(hints kernelHints) (backend, error) {
 	if err != nil {
 		return nil, fmt.Errorf(errWinCreatePort, err)
 	}
-	mask := uint32(winNameMask)
-	if hints.reportsModify() {
-		mask |= winModifyMask
-	}
 	b := &windowsBackend{
 		sink:      newSink(),
-		mask:      mask,
+		mask:      winNameMask | winKindBits.mask(hints.kinds()),
+		modified:  hints.kinds() & winModifiedKinds,
 		port:      port,
 		roots:     make(map[uintptr]*winRoot),
 		byPath:    make(map[string]*winRoot),
@@ -444,15 +456,23 @@ func (b *windowsBackend) parse(root string, names *shortNames, prune pruneFunc, 
 			names.forget(reported, path)
 			bt.add(path, Delete, isDir)
 		case windows.FILE_ACTION_MODIFIED:
-			if !isDir {
-				bt.add(path, Modify, false)
-			}
+			bt.addKinds(path, b.modifiedKinds(rec), isDir)
 		}
 		if next == winNoNextEntry {
 			return
 		}
 		off += int(next)
 	}
+}
+
+func (b *windowsBackend) modifiedKinds(rec []byte) kindSet {
+	if b.modified != winModifiedKinds {
+		return b.modified
+	}
+	if binary.LittleEndian.Uint64(rec[winExtChangedOffset:]) != binary.LittleEndian.Uint64(rec[winExtWrittenOffset:]) {
+		return 1 << Attrib
+	}
+	return 1 << Modify
 }
 
 func appendUTF16Path(dst []byte, root string, name []byte) []byte {

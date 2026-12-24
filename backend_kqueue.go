@@ -17,6 +17,8 @@ import (
 
 const exactFlush = true
 
+const backendName = "kqueue"
+
 const nestRoots = false
 
 const (
@@ -27,6 +29,7 @@ const (
 	kqueueNodeMask     = unix.NOTE_WRITE | unix.NOTE_EXTEND | unix.NOTE_DELETE | unix.NOTE_RENAME | unix.NOTE_REVOKE
 	kqueueGoneMask     = unix.NOTE_DELETE | unix.NOTE_RENAME | unix.NOTE_REVOKE
 	kqueueWriteMask    = unix.NOTE_WRITE | unix.NOTE_EXTEND
+	kqueueAttribMask   = unix.NOTE_ATTRIB | unix.NOTE_LINK
 	kqueueAddFlags     = unix.EV_ADD | unix.EV_ENABLE | unix.EV_CLEAR
 	kqueueWakeName     = "wake pipe"
 	errKqueueCreate    = "create kqueue: %w"
@@ -36,6 +39,16 @@ const (
 	errKqueueKevent    = "wait for kqueue events: %w"
 	errKqueueReadDir   = "read watched directory %q: %w"
 )
+
+var kqueueKindBits = kindBits{
+	Modify:       kqueueWriteMask,
+	Attrib:       kqueueAttribMask,
+	Open:         kqueueOpenNote,
+	CloseWrite:   kqueueCloseWriteNote,
+	CloseNoWrite: kqueueCloseNote,
+}
+
+var supportedKinds = kqueueKindBits.reported()
 
 var (
 	kqueueWakeMsg = []byte{0}
@@ -79,6 +92,8 @@ type kqueueBackend struct {
 	wg        sync.WaitGroup
 
 	hints      kernelHints
+	dirNotes   uint32
+	fileNotes  uint32
 	mu         sync.Mutex
 	nodes      map[int]*kqueueNode
 	byPath     map[string]*kqueueNode
@@ -126,9 +141,15 @@ func newBackend(hints kernelHints) (backend, error) {
 		_ = unix.Close(kq)
 		return nil, fmt.Errorf(errKqueueRegister, kqueueWakeName, err)
 	}
+	dirNotes := uint32(kqueueNodeMask)
+	if hints.kinds().has(Attrib) {
+		dirNotes |= unix.NOTE_ATTRIB
+	}
 	b := &kqueueBackend{
 		sink:       newSink(),
 		hints:      hints,
+		dirNotes:   dirNotes,
+		fileNotes:  kqueueGoneMask | kqueueKindBits.mask(hints.kinds()),
 		kq:         kq,
 		wakeR:      pipe[0],
 		wakeW:      pipe[1],
@@ -448,12 +469,14 @@ func (b *kqueueBackend) addNodeLocked(path string, isDir bool, bt *batch) (*kque
 		return nil, fmt.Errorf(errKqueueOpen, path, err)
 	}
 	node := &kqueueNode{fd: fd, path: path, gen: b.gen}
+	notes := b.fileNotes
 	if isDir {
 		node.entries = make(map[string]kqueueEntry)
+		notes = b.dirNotes
 	}
 	b.nodes[fd] = node
 	b.byPath[path] = node
-	b.changes = append(b.changes, unix.Kevent_t{Ident: uint64(fd), Filter: unix.EVFILT_VNODE, Flags: kqueueAddFlags | kqueueReceiptFlag, Fflags: kqueueNodeMask}) //nolint:gosec // file descriptors are non-negative
+	b.changes = append(b.changes, unix.Kevent_t{Ident: uint64(fd), Filter: unix.EVFILT_VNODE, Flags: kqueueAddFlags | kqueueReceiptFlag, Fflags: notes}) //nolint:gosec // file descriptors are non-negative
 	if len(b.changes) == cap(b.changes) {
 		b.flushChangesLocked(bt)
 	}
@@ -461,7 +484,7 @@ func (b *kqueueBackend) addNodeLocked(path string, isDir bool, bt *batch) (*kque
 }
 
 func (b *kqueueBackend) watchFileLocked(path string, bt *batch) {
-	if !b.hints.accepts(Modify, path) {
+	if !b.hints.acceptsFile(path) {
 		return
 	}
 	if _, err := b.addNodeLocked(path, false, bt); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -640,6 +663,9 @@ func (b *kqueueBackend) dirEventLocked(node *kqueueNode, fflags uint32, bt *batc
 		b.dirGoneLocked(node, bt)
 		return
 	}
+	if fflags&unix.NOTE_ATTRIB != 0 {
+		bt.add(node.path, Attrib, true)
+	}
 	if fflags&kqueueWriteMask != 0 {
 		b.rescanLocked(node, bt)
 	}
@@ -727,9 +753,7 @@ func (b *kqueueBackend) rescanLocked(dir *kqueueNode, bt *batch) {
 func (b *kqueueBackend) fileEventLocked(node *kqueueNode, fflags uint32, bt *batch) {
 	path := node.path
 	if fflags&kqueueGoneMask == 0 {
-		if fflags&kqueueWriteMask != 0 {
-			bt.add(path, Modify, false)
-		}
+		bt.addKinds(path, kqueueKindBits.kinds(fflags), false)
 		return
 	}
 	b.removeNodeLocked(node)

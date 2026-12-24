@@ -7,10 +7,14 @@ import (
 )
 
 const (
-	eventCreateName = "create"
-	eventModifyName = "modify"
-	eventDeleteName = "delete"
-	eventUnknown    = "unknown"
+	eventCreateName       = "create"
+	eventModifyName       = "modify"
+	eventDeleteName       = "delete"
+	eventAttribName       = "attrib"
+	eventOpenName         = "open"
+	eventCloseWriteName   = "close-write"
+	eventCloseNoWriteName = "close-nowrite"
+	eventUnknown          = "unknown"
 )
 
 type EventKind uint8
@@ -19,7 +23,13 @@ const (
 	Create EventKind = iota + 1
 	Modify
 	Delete
+	Attrib
+	Open
+	CloseWrite
+	CloseNoWrite
 )
+
+const lastKind = CloseNoWrite
 
 func (k EventKind) String() string {
 	switch k {
@@ -29,6 +39,14 @@ func (k EventKind) String() string {
 		return eventModifyName
 	case Delete:
 		return eventDeleteName
+	case Attrib:
+		return eventAttribName
+	case Open:
+		return eventOpenName
+	case CloseWrite:
+		return eventCloseWriteName
+	case CloseNoWrite:
+		return eventCloseNoWriteName
 	default:
 		return eventUnknown
 	}
@@ -36,9 +54,29 @@ func (k EventKind) String() string {
 
 type kindSet uint8
 
-const allKinds = kindSet(1<<Create | 1<<Modify | 1<<Delete)
+const (
+	defaultKinds = kindSet(1<<Create | 1<<Modify | 1<<Delete)
+	entryKinds   = kindSet(1<<Create | 1<<Delete)
+	fileKinds    = kindSet(1<<Modify | 1<<Attrib | 1<<Open | 1<<CloseWrite | 1<<CloseNoWrite)
+	dirKinds     = entryKinds | 1<<Attrib
+)
 
 func (s kindSet) has(k EventKind) bool { return s&(1<<k) != 0 }
+
+func (s kindSet) reportable(isDir bool) kindSet {
+	if isDir {
+		return s & dirKinds
+	}
+	return s
+}
+
+func (s kindSet) each(yield func(EventKind) bool) {
+	for k := Create; k <= lastKind; k++ {
+		if s.has(k) && !yield(k) {
+			return
+		}
+	}
+}
 
 type Event struct {
 	Kind  EventKind
@@ -48,14 +86,17 @@ type Event struct {
 }
 
 const (
-	errClosedMsg   = "fsd: watcher is closed"
-	errOverflowMsg = "fsd: kernel event queue overflowed"
-	errDroppedMsg  = "fsd: %d errors dropped because Errors() was not drained"
+	errClosedMsg          = "fsd: watcher is closed"
+	errOverflowMsg        = "fsd: kernel event queue overflowed"
+	errUnsupportedKindMsg = "fsd: event kind not supported"
+	errDroppedMsg         = "fsd: %d errors dropped because Errors() was not drained"
+	errKindUnsupportedMsg = "%s events with the %s backend on %s: %w"
 )
 
 var (
-	ErrClosed   = errors.New(errClosedMsg)
-	ErrOverflow = errors.New(errOverflowMsg)
+	ErrClosed          = errors.New(errClosedMsg)
+	ErrOverflow        = errors.New(errOverflowMsg)
+	ErrUnsupportedKind = errors.New(errUnsupportedKindMsg)
 )
 
 type DroppedErrorsError struct {

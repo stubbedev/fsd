@@ -229,3 +229,60 @@ func BenchmarkUnmatchedWrites(b *testing.B) {
 		}
 	}
 }
+
+func flushOnlyFile(b *testing.B, pattern func(dir, file string) string, kinds ...EventKind) (*Watcher, string) {
+	b.Helper()
+	dir := b.TempDir()
+	path := filepath.Join(dir, "f")
+	if err := os.WriteFile(path, nil, testFilePerm); err != nil {
+		b.Fatal(err)
+	}
+	w, err := New(WithFlushOnly(), WithKinds(kinds...), WithPaths(pattern(dir, path)))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = w.Close() })
+	return w, path
+}
+
+func globIn(dir, _ string) string { return Literal(dir) + "/*" }
+
+func literalFile(_, file string) string { return Literal(file) }
+
+func BenchmarkFileEvents(b *testing.B) {
+	modes := [2]os.FileMode{readOnlyPerm, testFilePerm}
+	line := []byte("x")
+	for _, tc := range []struct {
+		name    string
+		kind    EventKind
+		pattern func(dir, file string) string
+		act     func(f *os.File, i int) error
+	}{
+		{name: "modify/glob", kind: Modify, pattern: globIn, act: func(f *os.File, _ int) error { _, err := f.WriteAt(line, 0); return err }},
+		{name: "attrib/glob", kind: Attrib, pattern: globIn, act: func(f *os.File, i int) error { return f.Chmod(modes[i%len(modes)]) }},
+		{name: "attrib/literal", kind: Attrib, pattern: literalFile, act: func(f *os.File, i int) error { return f.Chmod(modes[i%len(modes)]) }},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			w, path := flushOnlyFile(b, tc.pattern, tc.kind)
+			f, err := os.OpenFile(path, os.O_RDWR, 0)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer func() { _ = f.Close() }()
+			seen := 0
+			count := func(Event) { seen++ }
+			b.ReportAllocs()
+			for i := 0; b.Loop(); i++ {
+				if err := tc.act(f, i); err != nil {
+					b.Fatal(err)
+				}
+				if err := w.Flush(count); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if seen == 0 {
+				b.Fatalf("no %s event", tc.kind)
+			}
+		})
+	}
+}

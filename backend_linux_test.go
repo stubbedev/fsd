@@ -235,3 +235,57 @@ func TestLinuxAnOverflowRearmsDirectoriesReplacedMeanwhile(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxKernelMasksFollowKinds(t *testing.T) {
+	const access = unix.IN_OPEN | unix.IN_CLOSE_WRITE | unix.IN_CLOSE_NOWRITE
+	for _, tc := range []struct {
+		name  string
+		kinds []EventKind
+		file  uint32
+	}{
+		{name: "default"},
+		{name: "default listed", kinds: []EventKind{Create, Modify, Delete}, file: unix.IN_MODIFY},
+		{name: "entries only", kinds: []EventKind{Create, Delete}},
+		{name: "attrib", kinds: []EventKind{Attrib}, file: unix.IN_ATTRIB},
+		{name: "access", kinds: []EventKind{Open, CloseWrite, CloseNoWrite}, file: access},
+		{name: "every kind", kinds: everyKind.list(), file: unix.IN_MODIFY | unix.IN_ATTRIB | access},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if tc.kinds == nil {
+				tc.file = unix.IN_MODIFY
+			}
+			globbed, listed := t.TempDir(), t.TempDir()
+			file := filepath.Join(listed, "f")
+			if err := os.WriteFile(file, nil, testFilePerm); err != nil {
+				t.Fatal(err)
+			}
+			opts := []Option{WithPaths(Literal(globbed)+"/*", Literal(file))}
+			if tc.kinds != nil {
+				opts = append(opts, WithKinds(tc.kinds...))
+			}
+			w, err := New(opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = w.Close() }()
+			b := inotifyOf(t, w)
+			if dw, _ := watchOf(b, globbed); dw.mask != inotifyDirMask|tc.file {
+				t.Errorf("globbed directory mask %#x, want %#x", dw.mask, inotifyDirMask|tc.file)
+			}
+			if dw, _ := watchOf(b, listed); dw.mask != inotifyDirMask {
+				t.Errorf("directory of a literal file has mask %#x, want %#x", dw.mask, inotifyDirMask)
+			}
+			fw, ok := watchOf(b, file)
+			if tc.file == 0 {
+				if ok {
+					t.Errorf("literal file watched with mask %#x though no file kind is wanted", fw.mask)
+				}
+				return
+			}
+			if !ok || fw.mask != tc.file {
+				t.Errorf("literal file mask %#x (watched %v), want %#x", fw.mask, ok, tc.file)
+			}
+		})
+	}
+}

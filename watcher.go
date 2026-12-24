@@ -36,7 +36,7 @@ type Watcher struct {
 	baseSlash string
 	include   []*pathMatcher
 	exclude   []*pathMatcher
-	kinds     kindSet
+	wanted    kindSet
 	filter    func(Event) bool
 	debounce  time.Duration
 	initial   bool
@@ -106,13 +106,16 @@ func newWatcher(openBackend func(kernelHints) (backend, error), opts ...Option) 
 	}
 	kinds := cfg.kinds
 	if kinds == 0 {
-		kinds = allKinds
+		kinds = defaultKinds
+	}
+	if err := checkKinds(kinds); err != nil {
+		return nil, err
 	}
 	w := &Watcher{
 		baseSlash:  baseSlash,
 		include:    include,
 		exclude:    exclude,
-		kinds:      kinds,
+		wanted:     kinds,
 		filter:     cfg.filter,
 		debounce:   cfg.debounce,
 		initial:    cfg.initial,
@@ -406,21 +409,21 @@ func (w *Watcher) prune(dir string) bool {
 	return !w.index.needsDir(dirSlash)
 }
 
-func (w *Watcher) modifiesChildren(dir string) bool {
-	return w.kinds.has(Modify) && w.index.modifiesChildren(filepath.ToSlash(dir))
+func (w *Watcher) kinds() kindSet { return w.wanted }
+
+func (w *Watcher) watchesChildren(dir string) bool {
+	return w.wanted&fileKinds != 0 && w.index.watchesChildren(filepath.ToSlash(dir))
 }
 
 func (w *Watcher) eachLiteralFile(dir string, fn func(name string)) {
-	if w.kinds.has(Modify) {
+	if w.wanted&fileKinds != 0 {
 		w.index.eachLiteralFile(filepath.ToSlash(dir), fn)
 	}
 }
 
 func (w *Watcher) watchesFile(path string) bool {
-	return w.kinds.has(Modify) && w.index.literalFileAt(filepath.ToSlash(path))
+	return w.wanted&fileKinds != 0 && w.index.literalFileAt(filepath.ToSlash(path))
 }
-
-func (w *Watcher) reportsModify() bool { return w.kinds.has(Modify) }
 
 func (w *Watcher) flushOnly() bool { return w.onFlush }
 
@@ -496,15 +499,20 @@ func (w *Watcher) translate(raw rawEvent) (Event, bool) {
 }
 
 func (w *Watcher) accepts(kind EventKind, path string) bool {
-	if !w.kinds.has(kind) {
-		return false
-	}
+	return w.wanted.has(kind) && w.matches(path)
+}
+
+func (w *Watcher) acceptsFile(path string) bool {
+	return w.wanted&fileKinds != 0 && w.matches(path)
+}
+
+func (w *Watcher) matches(path string) bool {
 	slash := filepath.ToSlash(path)
 	return w.index.match(slash) && w.selects(slash)
 }
 
 func (w *Watcher) reportsRoot(raw rawEvent) bool {
-	return w.kinds.has(raw.kind) && w.selects(filepath.ToSlash(raw.path))
+	return w.wanted.has(raw.kind) && w.selects(filepath.ToSlash(raw.path))
 }
 
 func (w *Watcher) selects(slash string) bool {

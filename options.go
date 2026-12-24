@@ -69,7 +69,7 @@ func WithKinds(kinds ...EventKind) Option {
 			return errors.New(errNoKindsMsg)
 		}
 		for _, k := range kinds {
-			if k < Create || k > Delete {
+			if k < Create || k > lastKind {
 				return errors.New(errUnknownKindMsg)
 			}
 			c.kinds |= 1 << k

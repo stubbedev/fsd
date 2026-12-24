@@ -20,13 +20,14 @@ import (
 
 const exactFlush = true
 
+const backendName = "inotify"
+
 const nestRoots = false
 
 const (
 	inotifyInitFlags     = unix.IN_CLOEXEC | unix.IN_NONBLOCK
 	inotifyDirOpenFlags  = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC
 	inotifyDirMask       = unix.IN_CREATE | unix.IN_DELETE | unix.IN_MOVED_FROM | unix.IN_MOVED_TO | unix.IN_DELETE_SELF | unix.IN_MOVE_SELF | unix.IN_ONLYDIR | unix.IN_EXCL_UNLINK
-	inotifyFileMask      = unix.IN_MODIFY
 	inotifyEventHdrSize  = 16
 	inotifyUint32Size    = 4
 	inotifyEventMaxSize  = inotifyEventHdrSize + unix.NAME_MAX + 1
@@ -45,6 +46,16 @@ const (
 	errStatEntry         = "stat %q: %w"
 )
 
+var inotifyKindBits = kindBits{
+	Modify:       unix.IN_MODIFY,
+	Attrib:       unix.IN_ATTRIB,
+	Open:         unix.IN_OPEN,
+	CloseWrite:   unix.IN_CLOSE_WRITE,
+	CloseNoWrite: unix.IN_CLOSE_NOWRITE,
+}
+
+var supportedKinds = inotifyKindBits.reported()
+
 type inotifyBackend struct {
 	sink
 	fd        int
@@ -61,6 +72,7 @@ type inotifyBackend struct {
 	drain    func(fd uintptr)
 
 	hints      kernelHints
+	fileMask   uint32
 	mu         sync.Mutex
 	wdToPath   map[int32]inotifyTarget
 	aliases    map[int32][]string
@@ -111,6 +123,7 @@ func newBackend(hints kernelHints) (backend, error) {
 	b := &inotifyBackend{
 		sink:       newSink(),
 		hints:      hints,
+		fileMask:   inotifyKindBits.mask(hints.kinds()),
 		fd:         fd,
 		file:       file,
 		conn:       conn,
@@ -263,9 +276,7 @@ func (b *inotifyBackend) handleLocked(watched inotifyTarget, wd int32, mask uint
 	bt := &b.loopBatch
 	dirPath := watched.path
 	if watched.file {
-		if mask&unix.IN_MODIFY != 0 {
-			bt.add(dirPath, Modify, false)
-		}
+		bt.addKinds(dirPath, inotifyKindBits.kinds(mask), false)
 		return
 	}
 	isDir := mask&unix.IN_ISDIR != 0
@@ -276,7 +287,7 @@ func (b *inotifyBackend) handleLocked(watched inotifyTarget, wd int32, mask uint
 		switch {
 		case isDir:
 			b.adoptTreeLocked(strings.Clone(target))
-		case b.pathToWd[dirPath].mask&unix.IN_MODIFY == 0 && b.hints.watchesFile(target):
+		case b.pathToWd[dirPath].mask&b.fileMask == 0 && b.hints.watchesFile(target):
 			target = strings.Clone(target)
 			if w, stale := b.pathToWd[target]; stale && w.file {
 				b.rmWatchLocked(target, w.wd)
@@ -297,13 +308,13 @@ func (b *inotifyBackend) handleLocked(watched inotifyTarget, wd int32, mask uint
 		if isDir {
 			b.removeTreeLocked(target)
 		}
-	case mask&unix.IN_MODIFY != 0:
-		if !isDir {
-			bt.addBorrowed(b.joinViewLocked(dirPath, name), Modify, false)
-		}
 	case mask&unix.IN_MOVE_SELF != 0:
 		if !b.stillAtLocked(dirPath, wd) {
 			b.removeTreeLocked(dirPath)
+		}
+	case len(name) > 0:
+		if kinds := inotifyKindBits.kinds(mask).reportable(isDir); kinds != 0 {
+			bt.addKindsBorrowed(b.joinViewLocked(dirPath, name), kinds, isDir)
 		}
 	}
 }
@@ -379,7 +390,7 @@ func (b *inotifyBackend) extend(root watchRoot, prune pruneFunc, regions []watch
 func (b *inotifyBackend) extendLocked(root string, region watchRegion, entry rootEntry, bt *batch) error {
 	if region.kind == regionFile {
 		if parent, watched := b.pathToWd[region.dir()]; watched {
-			if parent.mask&unix.IN_MODIFY != 0 {
+			if b.fileMask == 0 || parent.mask&b.fileMask != 0 {
 				return nil
 			}
 			return ignoreGone(b.addFileWatchLocked(region.path))
@@ -473,6 +484,12 @@ func (bt *batch) addBorrowed(path string, kind EventKind, isDir bool) {
 	}
 }
 
+func (bt *batch) addKindsBorrowed(path string, kinds kindSet, isDir bool) {
+	for k := range kinds.reportable(isDir).each {
+		bt.addBorrowed(path, k, isDir)
+	}
+}
+
 func (b *inotifyBackend) joinPathLocked(dir string, name []byte) string {
 	return strings.Clone(b.joinViewLocked(dir, name))
 }
@@ -487,8 +504,8 @@ func (b *inotifyBackend) joinViewLocked(dir string, name []byte) string {
 }
 
 func (b *inotifyBackend) dirMask(dir string) uint32 {
-	if b.hints.modifiesChildren(dir) {
-		return inotifyDirMask | unix.IN_MODIFY
+	if b.hints.watchesChildren(dir) {
+		return inotifyDirMask | b.fileMask
 	}
 	return inotifyDirMask
 }
@@ -514,7 +531,7 @@ func (b *inotifyBackend) addWatchLocked(dir string) error {
 	var err error
 	b.hints.eachLiteralFile(dir, func(name string) {
 		path := joinPath(dir, name)
-		if mask&unix.IN_MODIFY != 0 {
+		if mask&b.fileMask != 0 {
 			if fw, ok := b.pathToWd[path]; ok && fw.file {
 				b.rmWatchLocked(path, fw.wd)
 			}
@@ -544,7 +561,7 @@ func (b *inotifyBackend) addFileWatchLocked(path string) error {
 	if st.Mode&unix.S_IFMT == unix.S_IFDIR {
 		return nil
 	}
-	return ignoreGone(b.bindLocked(inotifyTarget{path: path, file: true}, inotifyFileMask))
+	return ignoreGone(b.bindLocked(inotifyTarget{path: path, file: true}, b.fileMask))
 }
 
 func (b *inotifyBackend) bindLocked(target inotifyTarget, mask uint32) error {

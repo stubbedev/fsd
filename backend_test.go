@@ -19,11 +19,12 @@ const (
 
 type everyChange struct{}
 
-func (everyChange) modifiesChildren(string) bool         { return true }
+func (everyChange) kinds() kindSet                       { return defaultKinds }
+func (everyChange) watchesChildren(string) bool          { return true }
 func (everyChange) eachLiteralFile(string, func(string)) {}
 func (everyChange) watchesFile(string) bool              { return false }
-func (everyChange) reportsModify() bool                  { return true }
 func (everyChange) accepts(EventKind, string) bool       { return true }
+func (everyChange) acceptsFile(string) bool              { return true }
 func (everyChange) flushOnly() bool                      { return false }
 
 func waitForEvent(t *testing.T, w *Watcher, timeout time.Duration, want func(Event) bool) Event {
