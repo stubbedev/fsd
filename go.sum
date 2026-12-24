@@ -1,2 +1,4 @@
+github.com/stubbedev/memory-go v0.9.0 h1:j9rmZHxypQMT+/ZkdxoE1q171HN+TGvUJeQ6J7psAMg=
+github.com/stubbedev/memory-go v0.9.0/go.mod h1:xFfvhQ09d56u2cwLypPpEZS/iPQcZ3zW1XAUM8lp66Y=
 golang.org/x/sys v0.51.0 h1:GiQbI5SIsPK6ijvHbEJTccHfVpu1NeUOzk2I0ojkU/s=
 golang.org/x/sys v0.51.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=

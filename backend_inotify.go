@@ -14,8 +14,8 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"unsafe"
 
+	memory "github.com/stubbedev/memory-go"
 	"golang.org/x/sys/unix"
 )
 
@@ -567,7 +567,7 @@ func (b *inotifyBackend) joinViewLocked(dir string, name []byte) string {
 		b.pathBuf = append(b.pathBuf, pathSep)
 	}
 	b.pathBuf = append(b.pathBuf, name...)
-	return unsafe.String(unsafe.SliceData(b.pathBuf), len(b.pathBuf)) //nolint:gosec // the view is only read before pathBuf is next written
+	return memory.BorrowString(b.pathBuf)
 }
 
 func (b *inotifyBackend) dirMask(dir string) uint32 {
