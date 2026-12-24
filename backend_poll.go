@@ -113,8 +113,6 @@ func (b *pollBackend) close() error {
 		b.mu.Unlock()
 		close(b.done)
 		b.wg.Wait()
-		close(b.out)
-		close(b.errs)
 	})
 	return nil
 }

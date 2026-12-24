@@ -716,17 +716,9 @@ func (w *Watcher) pump() {
 		select {
 		case out <- next:
 			q.pop()
-		case raw, ok := <-eventsCh:
-			if !ok {
-				eventsCh = nil
-				continue
-			}
+		case raw := <-eventsCh:
 			handle(raw)
-		case err, ok := <-errorsCh:
-			if !ok {
-				errorsCh = nil
-				continue
-			}
+		case err := <-errorsCh:
 			backendError(err)
 		case overflowCh <- ErrOverflow:
 			overflowed = false
@@ -740,17 +732,9 @@ func (w *Watcher) pump() {
 		case pending := <-w.flushReq:
 			for drained := false; !drained; {
 				select {
-				case raw, ok := <-eventsCh:
-					if !ok {
-						eventsCh = nil
-						continue
-					}
+				case raw := <-eventsCh:
 					handle(raw)
-				case err, ok := <-errorsCh:
-					if !ok {
-						errorsCh = nil
-						continue
-					}
+				case err := <-errorsCh:
 					backendError(err)
 				case raw := <-w.inject:
 					handle(raw)

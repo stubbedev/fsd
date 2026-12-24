@@ -101,8 +101,6 @@ func (f *fakeBackend) close() error {
 		f.mu.Lock()
 		f.closedFlag = true
 		f.mu.Unlock()
-		close(f.eventsCh)
-		close(f.errsCh)
 	})
 	return nil
 }

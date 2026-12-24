@@ -327,8 +327,6 @@ func (b *fseventsBackend) close() error {
 }
 
 func (b *fseventsBackend) loop() {
-	defer close(b.out)
-	defer close(b.errs)
 	var wake [fseventsWakeBufSize]byte
 	for {
 		if _, err := b.wakeR.Read(wake[:]); err != nil {

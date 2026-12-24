@@ -161,8 +161,6 @@ func (b *inotifyBackend) close() error {
 }
 
 func (b *inotifyBackend) loop() {
-	defer close(b.out)
-	defer close(b.errs)
 	if err := b.conn.Read(b.readOnce); err != nil {
 		select {
 		case <-b.done:

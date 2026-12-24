@@ -105,6 +105,7 @@ type kqueueBackend struct {
 	submission uint64
 	closing    []int
 	pulled     bool
+	pullMu     sync.Mutex
 	pullEvents []unix.Kevent_t
 	flushes    []chan struct{}
 	wakeBuf    []byte
@@ -180,6 +181,8 @@ func (b *kqueueBackend) close() error {
 		close(b.done)
 		_, _ = unix.Write(b.wakeW, kqueueWakeMsg)
 		b.wg.Wait()
+		b.pullMu.Lock()
+		defer b.pullMu.Unlock()
 		b.mu.Lock()
 		b.closed = true
 		for fd := range b.nodes {
@@ -197,8 +200,6 @@ func (b *kqueueBackend) close() error {
 }
 
 func (b *kqueueBackend) loop() {
-	defer close(b.out)
-	defer close(b.errs)
 	events := make([]unix.Kevent_t, kqueueEventBufSize)
 	for {
 		n, err := b.wait(events, nil)
@@ -292,6 +293,8 @@ func (b *kqueueBackend) takeFlushes() []chan struct{} {
 
 func (b *kqueueBackend) flush() error {
 	if b.pulled {
+		b.pullMu.Lock()
+		defer b.pullMu.Unlock()
 		select {
 		case <-b.done:
 			return ErrClosed

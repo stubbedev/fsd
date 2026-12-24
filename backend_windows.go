@@ -268,8 +268,6 @@ func (r *winRoot) readFailed(err error, bt *batch) {
 }
 
 func (b *windowsBackend) loop() {
-	defer close(b.out)
-	defer close(b.errs)
 	quitting := false
 	timeout := uint32(windows.INFINITE)
 	var flushes []chan struct{}
