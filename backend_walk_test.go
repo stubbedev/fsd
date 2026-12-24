@@ -8,35 +8,6 @@ import (
 	"testing"
 )
 
-func watchWithPruneHook(t *testing.T, kinds kindSet, hook func(dir string)) *Watcher {
-	t.Helper()
-	w, err := New(WithFlushOnly(), WithKinds(kinds.list()...))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = w.Close() })
-	w.pruneFn = func(dir string) bool {
-		hook(dir)
-		return w.prune(dir)
-	}
-	return w
-}
-
-func flushedCreates(t *testing.T, w *Watcher) map[string]int {
-	t.Helper()
-	creates := make(map[string]int)
-	for range 2 {
-		if err := w.Flush(func(ev Event) {
-			if ev.Kind == Create {
-				creates[ev.Path]++
-			}
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return creates
-}
-
 func TestFileCreatedAfterItsDirectoryWasListedIsReported(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

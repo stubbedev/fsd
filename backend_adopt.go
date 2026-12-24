@@ -14,7 +14,7 @@ const (
 	errAdoptWalk      = "scan %q: %w"
 )
 
-func adoptTree(root string, prune pruneFunc, bt *batch, stack []string) []string {
+func adoptTree(root string, prune pruneFunc, found func(path string, isDir bool), bt *batch, stack []string) []string {
 	if prune(root) {
 		return stack
 	}
@@ -23,7 +23,7 @@ func adoptTree(root string, prune pruneFunc, bt *batch, stack []string) []string
 		dir := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 		var err error
-		stack, err = adoptDir(dir, prune, bt, stack)
+		stack, err = adoptDir(dir, prune, found, stack)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			bt.fail(fmt.Errorf(errAdoptWalk, dir, err))
 		}
@@ -31,7 +31,7 @@ func adoptTree(root string, prune pruneFunc, bt *batch, stack []string) []string
 	return stack[:0]
 }
 
-func adoptDir(dir string, prune pruneFunc, bt *batch, stack []string) ([]string, error) {
+func adoptDir(dir string, prune pruneFunc, found func(path string, isDir bool), stack []string) ([]string, error) {
 	f, err := openDir(dir)
 	if err != nil {
 		return stack, err
@@ -42,7 +42,7 @@ func adoptDir(dir string, prune pruneFunc, bt *batch, stack []string) ([]string,
 		for _, entry := range entries {
 			path := joinPath(dir, entry.Name())
 			isDir := entry.IsDir()
-			bt.add(path, Create, isDir)
+			found(path, isDir)
 			if isDir && !prune(path) {
 				stack = append(stack, path)
 			}

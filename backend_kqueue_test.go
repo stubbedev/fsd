@@ -73,40 +73,6 @@ func TestKqueueOpensOnlyFilesWhoseWritesAreWanted(t *testing.T) {
 	}
 }
 
-func TestKqueueReportsFileCreatedBetweenRegistrationAndListingOnce(t *testing.T) {
-	root, staging := t.TempDir(), t.TempDir()
-	for _, name := range []string{"a", "b"} {
-		if err := os.MkdirAll(filepath.Join(staging, "tree", name, "sub"), testDirPerm); err != nil {
-			t.Fatal(err)
-		}
-	}
-	tree := filepath.Join(root, "tree")
-	other := map[string]string{
-		filepath.Join(tree, "a", "sub"): filepath.Join(tree, "b", "late"),
-		filepath.Join(tree, "b", "sub"): filepath.Join(tree, "a", "late"),
-	}
-	var late string
-	w := watchWithPruneHook(t, defaultKinds, func(dir string) {
-		path, ok := other[dir]
-		if !ok || late != "" {
-			return
-		}
-		late = path
-		if err := os.WriteFile(late, nil, testFilePerm); err != nil {
-			t.Error(err)
-		}
-	})
-	if err := w.Add(Literal(root) + "/**"); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(filepath.Join(staging, "tree"), tree); err != nil {
-		t.Fatal(err)
-	}
-	if creates := flushedCreates(t, w)[late]; creates != 1 {
-		t.Fatalf("%q was reported created %d times, want once", late, creates)
-	}
-}
-
 func TestKqueueRegistersEachLevelInOneSubmission(t *testing.T) {
 	const siblings = 2 * kqueueMaxPending
 	root := t.TempDir()

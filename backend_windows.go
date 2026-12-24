@@ -30,7 +30,9 @@ const (
 	winPortConcurrency   = math.MaxInt32
 	winQuitKey           = 0
 	winFlushKey          = 1
-	winFirstRootKey      = 2
+	winSettleKey         = 2
+	winFirstRootKey      = 3
+	winSettleLaps        = 3
 	winWatchSubtree      = 1
 	winWatchShallow      = 0
 	winNotifyExtended    = 2
@@ -51,6 +53,7 @@ const (
 	errWinAssociate      = "associate %q with completion port: %w"
 	errWinRead           = "read directory changes for %q: %w"
 	errWinWait           = "wait for directory changes: %w"
+	errWinSettle         = "queue behind directory changes: %w"
 )
 
 const exactFlush = true
@@ -104,6 +107,9 @@ type windowsBackend struct {
 	scratch   []byte
 	dirStack  []string
 	loopBatch batch
+	found     foundEntries
+	laps      uint64
+	settling  bool
 }
 
 func newBackend(hints kernelHints) (backend, error) {
@@ -126,6 +132,7 @@ func newBackend(hints kernelHints) (backend, error) {
 		scratch:   make([]byte, 0, winPathScratchSize),
 		pulled:    hints.flushOnly(),
 		loopBatch: batch{accepts: hints.accepts},
+		found:     newFoundEntries(),
 	}
 	if !b.pulled {
 		b.wg.Go(b.loop)
@@ -292,6 +299,8 @@ func (b *windowsBackend) loop() {
 		case key == winFlushKey:
 			flushes = append(flushes, b.takeFlushes()...)
 			timeout = 0
+		case key == winSettleKey:
+			b.settle()
 		}
 		if quitting && b.rootCount() == 0 {
 			return
@@ -336,6 +345,8 @@ func (b *windowsBackend) drain() error {
 			return nil
 		case err != nil:
 			return fmt.Errorf(errWinWait, err)
+		case key == winSettleKey:
+			b.settle()
 		}
 	}
 }
@@ -379,7 +390,26 @@ func (b *windowsBackend) rootCount() int {
 
 func (b *windowsBackend) complete(key uintptr, n uint32, ioErr error) {
 	b.collect(key, n, ioErr, &b.loopBatch)
-	b.deliver(&b.loopBatch)
+	b.finish(&b.loopBatch)
+}
+
+func (b *windowsBackend) settle() {
+	b.settling = false
+	b.laps++
+	b.found.release(b.laps, &b.loopBatch)
+	b.finish(&b.loopBatch)
+}
+
+func (b *windowsBackend) finish(bt *batch) {
+	if b.found.pending() && !b.settling {
+		if err := windows.PostQueuedCompletionStatus(b.port, 0, winSettleKey, nil); err != nil {
+			bt.fail(fmt.Errorf(errWinSettle, err))
+			b.found.release(math.MaxUint64, bt)
+		} else {
+			b.settling = true
+		}
+	}
+	b.deliver(bt)
 }
 
 func (b *windowsBackend) collect(key uintptr, n uint32, ioErr error, bt *batch) {
@@ -444,30 +474,47 @@ func (b *windowsBackend) parse(root string, names *shortNames, prune pruneFunc, 
 		b.scratch = appendUTF16Path(b.scratch[:0], root, rec[winExtNameOffset:winExtNameOffset+nameLen])
 		reported := string(b.scratch)
 		path := names.expandBelow(root, reported)
+		if b.found.pending() {
+			b.found.reveal(filepath.Dir(path), bt)
+		}
 		switch action {
 		case windows.FILE_ACTION_ADDED, windows.FILE_ACTION_RENAMED_NEW_NAME:
 			arrived := Create
 			if action == windows.FILE_ACTION_RENAMED_NEW_NAME {
 				arrived = MoveIn
 			}
+			found := b.found.claim(path, bt)
 			bt.add(path, arrived, isDir)
-			if isDir {
-				b.dirStack = adoptTree(path, prune, bt, b.dirStack)
+			if isDir && (!found || arrived == MoveIn) {
+				b.adoptTree(path, prune, bt)
 			}
 		case windows.FILE_ACTION_REMOVED:
 			names.forget(reported, path)
+			b.found.reveal(path, bt)
 			bt.add(path, Delete, isDir)
+			b.found.depart(path)
 		case windows.FILE_ACTION_RENAMED_OLD_NAME:
 			names.forget(reported, path)
+			b.found.reveal(path, bt)
 			bt.add(path, MoveOut, isDir)
+			b.found.depart(path)
 		case windows.FILE_ACTION_MODIFIED:
-			bt.addKinds(path, b.modifiedKinds(rec), isDir)
+			if kinds := b.modifiedKinds(rec).reportable(isDir); kinds != 0 {
+				b.found.reveal(path, bt)
+				bt.addKinds(path, kinds, isDir)
+			}
 		}
 		if next == winNoNextEntry {
 			return
 		}
 		off += int(next)
 	}
+}
+
+func (b *windowsBackend) adoptTree(dir string, prune pruneFunc, bt *batch) {
+	b.found.depart(dir)
+	b.dirStack = adoptTree(dir, prune, b.found.hold, bt, b.dirStack)
+	b.found.seal(b.laps + winSettleLaps)
 }
 
 func (b *windowsBackend) modifiedKinds(rec []byte) kindSet {

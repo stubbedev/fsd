@@ -212,26 +212,45 @@ type fseventsBirth struct {
 	born  int64
 }
 
+type fseventsSighting struct {
+	birth fseventsBirth
+	seq   uint64
+}
+
 type fseventsBirths struct {
-	recent  map[string]fseventsBirth
-	older   map[string]fseventsBirth
+	recent  map[string]fseventsSighting
+	older   map[string]fseventsSighting
 	rotated time.Time
+	seq     uint64
 }
 
-func (k *fseventsBirths) announce(path string, st *unix.Stat_t) (first bool) {
+func (k *fseventsBirths) last(path string) fseventsSighting {
+	if sighting, ok := k.recent[path]; ok {
+		return sighting
+	}
+	return k.older[path]
+}
+
+func (k *fseventsBirths) note(path string, birth fseventsBirth) {
 	if now := time.Now(); now.Sub(k.rotated) > fseventsBirthMemory {
-		k.recent, k.older, k.rotated = make(map[string]fseventsBirth), k.recent, now
+		k.recent, k.older, k.rotated = make(map[string]fseventsSighting), k.recent, now
 	}
-	birth := fseventsBirth{inode: st.Ino, born: st.Btim.Nano()}
-	known, ok := k.recent[path]
-	if !ok {
-		known, ok = k.older[path]
-	}
-	k.recent[path] = birth
-	return !ok || known != birth
+	k.seq++
+	k.recent[path] = fseventsSighting{birth: birth, seq: k.seq}
 }
 
-func (k *fseventsBirths) forget(path string) {
+func (k *fseventsBirths) announce(path string, st *unix.Stat_t, since uint64) (first bool) {
+	birth := fseventsBirth{inode: st.Ino, born: st.Btim.Nano()}
+	known := k.last(path)
+	k.note(path, birth)
+	return known.birth != birth || known.seq <= since
+}
+
+func (k *fseventsBirths) forget(path string, isDir bool) {
+	if isDir {
+		k.note(path, fseventsBirth{})
+		return
+	}
 	delete(k.recent, path)
 	delete(k.older, path)
 }
@@ -585,21 +604,26 @@ func (b *fseventsBackend) classify(path string, f uint32, st *unix.Stat_t, prune
 	case moved == 0:
 		bt.addKinds(path, changed, isDir)
 	case moved == fseventsItemRemoved, moved != fseventsItemCreated && st == nil:
-		b.births.forget(path)
+		b.births.forget(path, isDir)
 		left := Delete
 		if moved&fseventsItemRemoved == 0 {
 			left = MoveOut
 		}
 		bt.add(path, left, isDir)
 	default:
-		if st == nil || b.births.announce(path, st) {
+		since := b.births.last(path).seq
+		if st == nil || b.births.announce(path, st, 0) {
 			arrived := Create
 			if moved&^fseventsItemRemoved == fseventsItemRenamed {
 				arrived = MoveIn
 			}
 			bt.add(path, arrived, isDir)
 			if isDir {
-				b.dirStack = adoptTree(path, prune, bt, b.dirStack)
+				b.dirStack = adoptTree(path, prune, func(entry string, isDir bool) {
+					if st := lstat(entry); st == nil || b.births.announce(entry, st, since) {
+						bt.add(entry, Create, isDir)
+					}
+				}, bt, b.dirStack)
 			}
 		}
 		bt.addKinds(path, changed, isDir)
