@@ -431,7 +431,7 @@ func (b *kqueueBackend) extendLocked(regions []watchRegion, kw kqueueWalk) error
 				b.watchFileLocked(region.path, kw.bt)
 			}
 		case regionDir:
-			b.watchFilesLocked(dir, kw.bt)
+			b.watchEntriesLocked(dir, kw)
 		case regionTree:
 			if err := b.walkLocked(region.path, kw); err != nil {
 				return err
@@ -492,10 +492,32 @@ func (b *kqueueBackend) watchFileLocked(path string, bt *batch) {
 	}
 }
 
-func (b *kqueueBackend) watchFilesLocked(dir *kqueueNode, bt *batch) {
+func (b *kqueueBackend) watchPrunedDirLocked(path string, bt *batch) {
+	if !b.hints.accepts(Attrib, path) {
+		return
+	}
+	node, err := b.addNodeLocked(path, true, bt)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			bt.fail(err)
+		}
+		return
+	}
+	node.listed = false
+	clear(node.entries)
+}
+
+func (b *kqueueBackend) watchEntriesLocked(dir *kqueueNode, kw kqueueWalk) {
 	for name, entry := range dir.entries {
-		if entry.regular && !entry.gone {
-			b.watchFileLocked(joinPath(dir.path, name), bt)
+		if entry.gone {
+			continue
+		}
+		path := joinPath(dir.path, name)
+		switch {
+		case entry.regular:
+			b.watchFileLocked(path, kw.bt)
+		case entry.isDir && kw.prune(path):
+			b.watchPrunedDirLocked(path, kw.bt)
 		}
 	}
 }
@@ -545,6 +567,7 @@ func (b *kqueueBackend) sweepLocked(root string) {
 
 func (b *kqueueBackend) walkLocked(root string, kw kqueueWalk) error {
 	if kw.prune(root) {
+		b.watchPrunedDirLocked(root, kw.bt)
 		return nil
 	}
 	node, err := b.addNodeLocked(root, true, kw.bt)
@@ -589,6 +612,7 @@ func (b *kqueueBackend) listDirLocked(dir *kqueueNode, kw kqueueWalk, stack []*k
 		}
 		kw.onDir(path)
 		if kw.prune(path) {
+			b.watchPrunedDirLocked(path, kw.bt)
 			return
 		}
 		child, err := b.addNodeLocked(path, true, kw.bt)
@@ -624,6 +648,7 @@ func (b *kqueueBackend) remarkDirLocked(dir *kqueueNode, kw kqueueWalk, stack []
 			continue
 		}
 		if kw.prune(path) {
+			b.watchPrunedDirLocked(path, kw.bt)
 			continue
 		}
 		child, err := b.addNodeLocked(path, true, kw.bt)
@@ -666,7 +691,7 @@ func (b *kqueueBackend) dirEventLocked(node *kqueueNode, fflags uint32, bt *batc
 	if fflags&unix.NOTE_ATTRIB != 0 {
 		bt.add(node.path, Attrib, true)
 	}
-	if fflags&kqueueWriteMask != 0 {
+	if fflags&kqueueWriteMask != 0 && node.listed {
 		b.rescanLocked(node, bt)
 	}
 }

@@ -234,8 +234,10 @@ the BSDs are never watched.
   modification or rename of a path last changed before it.
 - BSD: kqueue requires an open descriptor per watched directory, and one per
   regular file a pattern asks `Modify`, `Attrib`, `Open`, `CloseWrite` or
-  `CloseNoWrite` for. Devices and FIFOs are never opened for watching, since
-  opening one has effects of its own, so only regular files report those kinds.
+  `CloseNoWrite` for. A directory a pattern matches without reaching below it
+  is opened only when `Attrib` is wanted. Devices and FIFOs are never opened
+  for watching, since opening one has effects of its own, so only regular files
+  report those kinds.
   kqueue merges repeated notes on one file between two reads: a file opened
   twice before fsd reads the queue is reported as opened once. Directory changes are detected by comparing directory listings.
   Registrations are batched into one `kevent` call where the OS supports

@@ -202,6 +202,16 @@ func TestFileKinds(t *testing.T) {
 	}
 }
 
+func chmodDir(t *testing.T, path string, perm os.FileMode) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no permission bits on directories")
+	}
+	if err := os.Chmod(path, perm); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDirectoryKinds(t *testing.T) {
 	if !exactFlush {
 		t.Skip("Flush is not exact on this platform")
@@ -216,9 +226,7 @@ func TestDirectoryKinds(t *testing.T) {
 	}{
 		{name: "chmod", act: func(t *testing.T, path string) {
 			t.Helper()
-			if err := os.Chmod(path, readOnlyPerm|0o111); err != nil {
-				t.Fatal(err)
-			}
+			chmodDir(t, path, readOnlyPerm|0o111)
 		}, want: 1 << Attrib},
 		{name: "list", act: func(t *testing.T, path string) {
 			t.Helper()
@@ -229,9 +237,6 @@ func TestDirectoryKinds(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if runtime.GOOS == "windows" && tc.name == "chmod" {
-				t.Skip("Windows has no permission bits on directories")
-			}
 			dir := t.TempDir()
 			sub := filepath.Join(dir, "sub")
 			if err := os.Mkdir(sub, testDirPerm); err != nil {
@@ -245,6 +250,110 @@ func TestDirectoryKinds(t *testing.T) {
 			tc.act(t, sub)
 			if got := flushedKinds(t, w, sub); got != tc.want {
 				t.Fatalf("%s reported %s, want %s", tc.name, kindNames(got), kindNames(tc.want))
+			}
+		})
+	}
+}
+
+func TestDirectoryAttribFollowsPatterns(t *testing.T) {
+	if !exactFlush {
+		t.Skip("Flush is not exact on this platform")
+	}
+	if !supportedKinds.has(Attrib) {
+		t.Skipf("the %s backend does not report attribute changes", backendName)
+	}
+	mkdir := func(t *testing.T, path string) {
+		t.Helper()
+		if err := os.Mkdir(path, testDirPerm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries := func(dir string) string { return Literal(dir) + "/*" }
+	expectCreate := func(t *testing.T, w *Watcher, path string, want kindSet) {
+		t.Helper()
+		if err := os.WriteFile(path, nil, testFilePerm); err != nil {
+			t.Fatal(err)
+		}
+		if got := flushedKinds(t, w, path); got != want {
+			t.Fatalf("creating %s reported %s, want %s", path, kindNames(got), kindNames(want))
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		pattern func(dir string) string
+		prepare func(t *testing.T, w *Watcher, dir, sub string)
+		want    kindSet
+	}{
+		{
+			name:    "directory created while watching",
+			pattern: entries,
+			prepare: func(t *testing.T, _ *Watcher, _, sub string) {
+				t.Helper()
+				if err := os.Remove(sub); err != nil {
+					t.Fatal(err)
+				}
+				mkdir(t, sub)
+			},
+			want: 1 << Attrib,
+		},
+		{
+			name:    "pattern added to a watched directory",
+			pattern: func(dir string) string { return Literal(dir) + "/*.go" },
+			prepare: func(t *testing.T, w *Watcher, dir, _ string) {
+				t.Helper()
+				if err := w.Add(entries(dir)); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: 1 << Attrib,
+		},
+		{
+			name:    "pattern below the directory added and removed",
+			pattern: entries,
+			prepare: func(t *testing.T, w *Watcher, _, sub string) {
+				t.Helper()
+				for _, name := range []string{"first", "second"} {
+					if err := w.Add(entries(sub)); err != nil {
+						t.Fatal(err)
+					}
+					expectCreate(t, w, filepath.Join(sub, name), 1<<Create)
+					if err := w.Remove(entries(sub)); err != nil {
+						t.Fatal(err)
+					}
+					expectCreate(t, w, filepath.Join(sub, name+" unwatched"), 0)
+				}
+			},
+			want: 1 << Attrib,
+		},
+		{
+			name:    "pattern matching the directory removed",
+			pattern: func(dir string) string { return Literal(dir) + "/*.go" },
+			prepare: func(t *testing.T, w *Watcher, dir, _ string) {
+				t.Helper()
+				if err := w.Add(entries(dir)); err != nil {
+					t.Fatal(err)
+				}
+				if err := w.Remove(entries(dir)); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			sub := filepath.Join(dir, "sub")
+			mkdir(t, sub)
+			w, err := New(WithFlushOnly(), WithKinds(Create, Delete, Attrib), WithPaths(tc.pattern(dir)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = w.Close() }()
+			tc.prepare(t, w, dir, sub)
+			flushedKinds(t, w, sub)
+			chmodDir(t, sub, 0o700)
+			if got := flushedKinds(t, w, sub); got != tc.want {
+				t.Fatalf("chmod reported %s, want %s", kindNames(got), kindNames(tc.want))
 			}
 		})
 	}
