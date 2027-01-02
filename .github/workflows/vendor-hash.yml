@@ -1,0 +1,16 @@
+name: vendor-hash
+
+on:
+  pull_request:
+    paths:
+      - go.mod
+      - go.sum
+
+permissions:
+  contents: read
+
+jobs:
+  vendor-hash:
+    uses: stubbedev/dependabot-fixes/.github/workflows/vendor-hash.yml@6c16bdc2e23b3b52f076d188d6acb206888cb4f9
+    secrets:
+      VENDOR_HASH_DEPLOY_KEY: ${{ secrets.VENDOR_HASH_DEPLOY_KEY }}
